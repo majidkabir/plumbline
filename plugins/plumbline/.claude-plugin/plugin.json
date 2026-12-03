@@ -1,11 +1,20 @@
 {
   "name": "plumbline",
   "displayName": "Plumbline",
-  "version": "0.1.0",
-  "description": "A gated workflow that takes software requirements to reviewed pull requests. Every step writes one deliverable, opens it as a PR and stops; merging the PR is the approval.",
+  "version": "0.2.0",
+  "description": "Gated workflows for Claude Code. /plumbline:task takes one task with acceptance criteria to a pull request with no person in the loop: separate agents plan, test, implement and review, and a script enforces failing-first tests, frozen tests, the build, mutation score and migration rules, then labels the PR by risk. The requirements track takes raw requirements to an approved baseline.",
   "author": {
     "name": "Majid Ghafouri"
   },
   "repository": "https://github.com/majidkabir/plumbline",
-  "keywords": ["requirements", "architecture", "workflow", "review", "sdlc"]
+  "keywords": [
+    "requirements",
+    "workflow",
+    "review",
+    "sdlc",
+    "spring-boot",
+    "tdd",
+    "mutation-testing",
+    "autonomous"
+  ]
 }

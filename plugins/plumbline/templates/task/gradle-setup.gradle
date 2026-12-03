@@ -1,0 +1,25 @@
+// What /plumbline:task-init adds to build.gradle (Groovy DSL; translate for
+// build.gradle.kts). Check both versions against the Gradle Plugin Portal and
+// Maven Central when you add them.
+
+plugins {
+    id 'info.solidsoft.pitest' version '1.19.0-rc.1'
+}
+
+dependencies {
+    testImplementation 'com.tngtech.archunit:archunit-junit5:1.4.2'
+}
+
+pitest {
+    junit5PluginVersion = '1.2.3'
+    // /plumbline:task passes the classes and tests of each task.
+    if (project.hasProperty('pitest.targetClasses')) {
+        targetClasses = project.property('pitest.targetClasses').split(',') as List
+    }
+    if (project.hasProperty('pitest.targetTests')) {
+        targetTests = project.property('pitest.targetTests').split(',') as List
+    }
+    outputFormats = ['XML', 'HTML']
+    timestampedReports = false
+    threads = 4
+}

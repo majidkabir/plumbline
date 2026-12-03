@@ -30,7 +30,13 @@ Rules that hold for every stage:
 5. **Component design.** One short document per component, reviewed separately.
 6. **UX and UI.** User flows, screens and wireframes, then a clickable prototype approved before any code.
 7. **Tasks.** One slice per feature: a backend task and a frontend task sharing the same API contract and acceptance criteria. Each task lists what it depends on and which files it owns.
-8. **Build loop, per task.** Tests, code, reviews by aspect, PR with a risk score. Minor PRs merge themselves; major ones wait for a person.
+8. **Build loop, per task.** Built as `/plumbline:task`: plan and plan
+   review, failing tests per acceptance criterion and test review, frozen
+   tests, code, build with ArchUnit, mutation score and migration checks, code
+   and security review, risk score, PR. No person in the loop: open questions
+   take their safest default and are listed on the PR; the risk score labels
+   the PR for a senior when a policy rule fires. It also runs on its own, on
+   any existing Spring Boot service, without stages 1 to 7.
 
 ## Parallel work
 
@@ -45,6 +51,9 @@ it. Merging is serial: rebase, full test run, merge.
 
 Deliverables: merging the pull request is the approval.
 
-Code: a risk score built mostly from fixed rules (paths touched, size, new
-dependencies, coverage change) decides. Changes to migrations, auth, CI, public
-APIs and the risk policy itself are always major.
+Code: the task workflow ends at the pull request; people merge. A risk score
+built from fixed rules in `docs/standards/task-policy.conf` (paths touched,
+size, files outside the plan, mutation score, destructive SQL, breaking API
+changes, reviewer notes, decisions made without the task owner) labels the PR
+low risk or needs senior review. Changes to migrations, security, CI, build
+files, public APIs and the policy itself always need a senior.
