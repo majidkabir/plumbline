@@ -16,7 +16,7 @@
 #   policy  <key>              print a policy value (read from the default branch)
 #   setup-begin                branch for /plumbline:task-init
 #   setup-finish               commit, push and open the setup PR
-#   begin   <id>               create or resume branch plumbline/task-<id>
+#   begin   <id>               create or resume branch <prefix>task-<id> (prefix: git config plumbline.branchPrefix, default plumbline/)
 #   lint    <id> task|plan     format checks
 #   review  <id> plan|tests|code|security   check a review, count the round, say what next
 #   decide  <id> plan|plan-review|tests|code|security   take every open question's Default
@@ -29,7 +29,9 @@
 #   abort   <id> <reason>      open a draft PR that names why the run stopped
 #   status  <id>               where the task stands
 #
-# POSIX sh + awk + git. gh is optional (used to open the PR).
+# POSIX sh + awk + git. gh (GitHub) or az (Azure DevOps) is optional, used to
+# open the PR. Files other tooling keeps changed in the working tree are
+# recorded at begin and never committed (see lib.sh).
 
 set -u
 
@@ -38,6 +40,7 @@ PLUGIN_ROOT=$(dirname "$SCRIPT_DIR")
 LINT="$SCRIPT_DIR/task-lint.awk"
 POLICY=docs/standards/task-policy.conf
 TASKS=docs/tasks
+. "$SCRIPT_DIR/lib.sh"
 
 die() { printf 'plumbline task: %s\n' "$*" >&2; exit 1; }
 say() { printf '%s\n' "$*"; }
@@ -120,16 +123,21 @@ need_task() {
 
 on_branch() {
   cur=$(git rev-parse --abbrev-ref HEAD)
-  [ "$cur" = "plumbline/task-$ID" ] || die "not on branch plumbline/task-$ID (on $cur). Run: task.sh begin $ID"
+  [ "$cur" = "$(branch_prefix)task-$ID" ] || die "not on branch $(branch_prefix)task-$ID (on $cur). Run: task.sh begin $ID"
 }
 
 acs()   { awk -v mode=acs -f "$LINT" "$(D)/task.md"; }
 rows()  { awk -v mode=rows -f "$LINT" "$(D)/plan.md"; }
 files() { awk -v mode=files -f "$LINT" "$(D)/plan.md"; }
 
-changed_since() { # paths changed since <ref>, committed or not, untracked included
+changed_raw() { # paths changed since <ref>, committed or not, untracked included
   { git diff --name-only "$1" 2>/dev/null; git ls-files --others --exclude-standard; } | sort -u
 }
+
+# The same, minus files that were already changed before begin and are still
+# exactly as they were (tooling's files; see lib.sh). These are never checked
+# against the task's scope and never committed.
+changed_since() { changed_raw "$1" | snap_filter; }
 
 is_test_path() { case "$1" in src/test/*|*/src/test/*) return 0 ;; esac; return 1; }
 is_main_src() { case "$1" in src/main/java/*|*/src/main/java/*|src/main/kotlin/*|*/src/main/kotlin/*) return 0 ;; esac; return 1; }
@@ -262,19 +270,19 @@ cmd_begin() {
   need_task
   out=$(awk -v mode=task -f "$LINT" "$(D)/task.md") || { say "$out"; die "task.md is not ready. Fix the findings above."; }
   say "$out"
-  br="plumbline/task-$ID"
+  br="$(branch_prefix)task-$ID"
   cur=$(git rev-parse --abbrev-ref HEAD)
   if [ "$cur" = "$br" ]; then
-    say "resuming on $br"
+    snap_refresh "$br"; say "resuming on $br"
   elif git rev-parse -q --verify "$br" >/dev/null; then
     git switch -q "$br" 2>/dev/null || git checkout -q "$br" || die "could not switch to $br"
-    say "resuming on $br"
+    snap_refresh "$br"; say "resuming on $br"
   else
-    dirty=$(changed_since HEAD | while IFS= read -r p; do is_task_doc "$p" || say "$p"; done)
-    [ -z "$dirty" ] || die "uncommitted changes outside $(D)/. Commit or stash them first:
-$dirty"
-    git switch -q -c "$br" "$BASE" 2>/dev/null || git checkout -q -b "$br" "$BASE" || die "could not create $br from $BASE"
+    git switch -q -c "$br" "$BASE" 2>/dev/null || git checkout -q -b "$br" "$BASE" \
+      || die "could not create $br from $BASE (do your local changes conflict with $BASE?)"
     say "branch: $br (from $BASE)"
+    n=$(changed_raw HEAD | while IFS= read -r p; do is_task_doc "$p" || say "$p"; done | snap_take "$br")
+    [ "$n" -gt 0 ] && say "carried over $n changed file(s) outside the task, left untouched and never committed"
   fi
   if [ -z "$(st_get base)" ]; then
     st_set base "$(git rev-parse HEAD)"; st_set phase plan
@@ -700,17 +708,10 @@ cmd_finish() {
     cp "$body" "$(D)/pr.md"; rm -f "$body"; return 0
   fi
   git push -q -u origin "$cur" || die "push failed"
-  if command -v gh >/dev/null 2>&1; then
-    if [ "$(st_get risk)" = high ]; then label="plumbline: needs senior review"; color=d93f0b
-    else label="plumbline: low risk"; color=0e8a16; fi
-    gh label create "$label" --color "$color" --force >/dev/null 2>&1 || true
-    set -- --base "${BASE#origin/}" --head "$cur" --title "$title" --body-file "$body" --label "$label"
-    [ -n "$draft" ] && set -- "$@" --draft
-    if url=$(gh pr create "$@" 2>&1); then say "pull request: $url"
-    else say "branch pushed, but the PR could not be opened: $url"; fi
-  else
-    say "gh is not installed: open the PR by hand for $cur. PR text is in $(D)/pr.md"
+  if [ "$(st_get risk)" = high ]; then label="plumbline: needs senior review"; else label="plumbline: low risk"; fi
+  if ! pr_open "${BASE#origin/}" "$cur" "$title" "$body" "$draft" "$label"; then
     cp "$body" "$(D)/pr.md"
+    say "PR text is in $(D)/pr.md"
   fi
   rm -f "$body"
 }
@@ -728,12 +729,7 @@ cmd_abort() { # the run cannot produce a correct change: open a draft PR that na
   git push -q -u origin "$cur" || die "push failed"
   body=$(mktemp)
   { cat "$(D)/risk.md"; say; for k in plan tests code security; do f="$(D)/review-$k.md"; [ -f "$f" ] && { say "### Last $k review"; say; sed '1,/^---$/d' "$f" | sed '1,/^---$/d'; say; }; done; } > "$body"
-  label="plumbline: blocked"
-  if command -v gh >/dev/null 2>&1; then
-    gh label create "$label" --color b60205 --force >/dev/null 2>&1 || true
-    if url=$(gh pr create --draft --base "${BASE#origin/}" --head "$cur" --title "$title" --body-file "$body" --label "$label" 2>&1); then say "draft pull request: $url"
-    else say "branch pushed, but the PR could not be opened: $url"; fi
-  else say "gh is not installed: open a draft PR by hand for $cur."; fi
+  pr_open "${BASE#origin/}" "$cur" "$title" "$body" draft "plumbline: blocked" || say "(open it as a draft)"
   rm -f "$body"
 }
 
@@ -756,20 +752,22 @@ cmd_status() {
 
 cmd_setup_begin() {
   refresh; BASE=$(base_ref)
-  dirty=$(changed_since HEAD)
-  [ -z "$dirty" ] || die "uncommitted changes. Commit or stash them first:
-$dirty"
-  br="plumbline/task-init-$(date +%Y%m%d-%H%M%S)"
-  git switch -q -c "$br" "$BASE" 2>/dev/null || git checkout -q -b "$br" "$BASE" || die "could not create $br"
+  br="$(branch_prefix)task-init-$(date +%Y%m%d-%H%M%S)"
+  git switch -q -c "$br" "$BASE" 2>/dev/null || git checkout -q -b "$br" "$BASE" \
+    || die "could not create $br from $BASE (do your local changes conflict with $BASE?)"
   say "branch: $br (from $BASE)"
+  n=$(changed_raw HEAD | snap_take "$br")
+  [ "$n" -gt 0 ] && say "carried over $n changed file(s), left untouched and never committed"
+  :
 }
 
 cmd_setup_finish() {
   BASE=$(base_ref)
   cur=$(git rev-parse --abbrev-ref HEAD)
-  case "$cur" in plumbline/task-init-*) : ;; *) die "not on a plumbline/task-init-* branch" ;; esac
+  pre=$(branch_prefix)
+  case "$cur" in "${pre}task-init-"*) : ;; *) die "not on a ${pre}task-init-* branch (on $cur)" ;; esac
   [ -f "$POLICY" ] || die "missing $POLICY"
-  git add -A
+  for p in $(changed_since HEAD); do git add -A -- "$p"; done
   git diff --cached --quiet && die "nothing to commit"
   git commit -q -m "plumbline: set up the task workflow" || die "commit failed"
   if ! has_remote; then say "local mode: merge $cur into $BASE to approve the setup."; return 0; fi
@@ -780,11 +778,7 @@ cmd_setup_finish() {
     say
     cat "$PLUGIN_ROOT/templates/review/task-init.md"
   } > "$body"
-  if command -v gh >/dev/null 2>&1 && url=$(gh pr create --base "${BASE#origin/}" --head "$cur" --title "plumbline: set up the task workflow" --body-file "$body" 2>&1); then
-    say "pull request: $url"
-  else
-    say "branch pushed; open the PR by hand for $cur."
-  fi
+  pr_open "${BASE#origin/}" "$cur" "plumbline: set up the task workflow" "$body" || :
   rm -f "$body"
 }
 

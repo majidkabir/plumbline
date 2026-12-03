@@ -6,13 +6,15 @@
 # usage: plumbline.sh <check|begin|lint|save|finish|status|init> [step] [title]
 #
 # "Approved" means: the deliverable is merged into the default branch.
-# POSIX sh + awk + git only. gh is optional (used to open the PR).
+# POSIX sh + awk + git only. gh (GitHub) or az (Azure DevOps) is optional,
+# used to open the PR.
 
 set -u
 
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 PLUGIN_ROOT=$(dirname "$SCRIPT_DIR")
 LINT="$SCRIPT_DIR/lint.awk"
+. "$SCRIPT_DIR/lib.sh"
 
 REQ=docs/req
 STD=docs/standards
@@ -107,6 +109,10 @@ outside_changes() { # changed paths the step may not touch
     is_allowed "$1" "$p" || say "$p"
   done
 }
+
+# Like outside_changes, minus files that were already changed before `begin`
+# and are still exactly as they were then (see snap_* in lib.sh).
+own_outside_changes() { outside_changes "$1" | snap_filter; }
 
 need_approved() { # need_approved <path> <producing command>
   approved "$1" || FAIL="${FAIL}
@@ -235,13 +241,14 @@ cmd_check() {
 cmd_begin() {
   refresh; BASE=$(base_ref)
   gate "$1" || { printf 'plumbline gate: /plumbline:%s is blocked.%s\n' "$1" "$FAIL" >&2; exit 1; }
-  bad=$(outside_changes "$1")
-  [ -z "$bad" ] || die "uncommitted changes outside this step's files. Commit or stash them first:
-$bad"
-  branch="plumbline/$1-$(date +%Y%m%d-%H%M%S)"
+  branch="$(branch_prefix)$1-$(date +%Y%m%d-%H%M%S)"
   git switch -q -c "$branch" "$BASE" 2>/dev/null || git checkout -q -b "$branch" "$BASE" \
     || die "could not create $branch from $BASE (do your local changes conflict with $BASE?)"
   say "branch: $branch (from $BASE)"
+  # Files other tools keep changed in the working tree are carried over and
+  # left alone; only changes made after this point count against the step.
+  n=$(outside_changes "$1" | snap_take "$branch")
+  [ "$n" -gt 0 ] && say "carried over $n changed file(s) outside this step, left untouched and never committed"
   say "this step may only change: $(allowed_paths "$1")"
 }
 
@@ -261,9 +268,10 @@ cmd_save() {
   step=$1; title=${2:-"plumbline: $1"}
   BASE=$(base_ref)
   cur=$(git rev-parse --abbrev-ref HEAD)
-  case "$cur" in plumbline/"$step"-*) : ;; *) die "not on a plumbline/$step-* branch (on $cur). Run begin first." ;; esac
+  pre=$(branch_prefix)
+  case "$cur" in "$pre$step"-*) : ;; *) die "not on a $pre$step-* branch (on $cur). Run begin first." ;; esac
 
-  bad=$(outside_changes "$step")
+  bad=$(own_outside_changes "$step")
   [ -z "$bad" ] || die "this step changed files it does not own. Revert them:
 $bad"
 
@@ -305,16 +313,7 @@ cmd_finish() {
     say "$SUMMARY"
     say '```'
   } > "$body"
-  if command -v gh >/dev/null 2>&1; then
-    if url=$(gh pr create --base "${BASE#origin/}" --head "$cur" --title "$title" --body-file "$body" 2>&1); then
-      say "pull request: $url"
-    else
-      say "branch pushed, but the PR could not be opened: $url"
-      say "Open it by hand for branch $cur."
-    fi
-  else
-    say "gh is not installed, so open the PR by hand for branch $cur."
-  fi
+  pr_open "${BASE#origin/}" "$cur" "$title" "$body" || :
   rm -f "$body"
 }
 
