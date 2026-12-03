@@ -120,7 +120,7 @@ against the step.
 
 | Command | Deliverable | You review |
 |---|---|---|
-| `/plumbline:init` | `docs/standards/` | Stack, constraints and company rules |
+| `/plumbline:init` | `docs/standards/`, filled from the repo (build files, config, deployment, CI, docs, code), each value citing its file | Stack, constraints and company rules |
 | `/plumbline:req-register` | `docs/req/register.md` | Nothing dropped, nothing sharpened |
 | `/plumbline:req-quality` | `docs/req/quality-report.md` | Scores and gaps |
 | `/plumbline:req-clarify` | `docs/req/questions.md`, `assumptions.md` | You answer and decide |

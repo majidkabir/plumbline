@@ -212,10 +212,30 @@ $F_ASSUME" awk -v mode=register -f "$LINT" "$F_REGISTER" ;;
   esac
 }
 
+# A new stack.md: every filled line names its source, and the unfilled marker
+# goes only when nothing under Stack and Architecture constraints is empty.
+lint_stack() {
+  awk -v marker="$UNFILLED" '
+    index($0, marker) { has_marker = 1 }
+    /^## / { s = substr($0, 4); next }
+    (s == "Stack" || s == "Architecture constraints" || s == "Limits") && /^- [^:]+:/ {
+      v = $0; sub(/^- [^:]+:[ \t]*/, "", v); k = $0; sub(/^- /, "", k); sub(/:.*/, "", k)
+      if (v == "") { if (s != "Limits") empty = empty "\n  - " k; next }
+      filled++
+      if (v !~ /\(source: [^)]+\)[ \t]*$/) { print "error: \"" k "\" has no source. End it with (source: <file>) or (source: user)"; bad = 1 }
+    }
+    END {
+      if (!has_marker && empty != "") { print "error: the plumbline:unfilled marker was removed, but these lines are empty:" empty; bad = 1 }
+      if (!bad) print "summary: stack.md has " (filled + 0) " filled lines" (empty != "" ? "; empty:" empty : "")
+      exit bad
+    }' "$F_STACK"
+}
+
 lint_step() {
   rc=0
   case "$1" in
-    init)         [ -f "$F_STACK" ] || { say "missing $F_STACK"; rc=1; } ;;
+    init)         if [ ! -f "$F_STACK" ]; then say "missing $F_STACK"; rc=1
+                  elif ! approved "$F_STACK"; then lint_stack || rc=1; fi ;;
     req-register) lint_file register || rc=1 ;;
     req-quality)  lint_file quality || rc=1 ;;
     req-clarify)  lint_file questions || rc=1; lint_file assumptions || rc=1; lint_file coverage || rc=1 ;;
@@ -317,7 +337,7 @@ cmd_finish() {
   rm -f "$body"
 }
 
-cmd_lint() { lint_step "$1"; }
+cmd_lint() { BASE=$(base_ref); lint_step "$1"; }
 
 state_of() { # state_of <path>
   if approved "$1"; then
