@@ -119,5 +119,22 @@ git remote set-url origin git@github.com:o/r.git
 out=$(PATH="$TMP/bin:$PATH"; pr_open main feature/g "T" "$TMP/body.md" draft "plumbline: blocked"); rc=$?
 check "gh: PR opened as draft with label" "[ $rc -eq 0 ] && grep -q -- 'pr create --base main --head feature/g --title T --body-file .* --draft --label plumbline: blocked' '$TMP/gh.log' && printf '%s' \"\$out\" | grep -q pull/7" "$(cat "$GH_LOG")"
 
+
+# ------------------------------------------------ init: stack.md from the repo
+new_repo "$TMP/r7"
+"$P" begin init >/dev/null 2>&1; "$P" init >/dev/null 2>&1
+out=$("$P" lint init 2>&1); rc=$?
+check "init lint passes on the untouched template" "[ $rc -eq 0 ]" "$out"
+sed -i.bak 's/^- Database:.*/- Database: PostgreSQL 16/' docs/standards/stack.md
+out=$("$P" lint init 2>&1); rc=$?
+check "init lint rejects a value without a source" "[ $rc -ne 0 ] && printf '%s' \"\$out\" | grep -q 'Database'" "$out"
+sed -i.bak 's/^- Database:.*/- Database: PostgreSQL 16 (source: docker-compose.yml)/' docs/standards/stack.md
+out=$("$P" lint init 2>&1); rc=$?
+check "init lint accepts a sourced value" "[ $rc -eq 0 ]" "$out"
+sed -i.bak '1d' docs/standards/stack.md
+out=$("$P" lint init 2>&1); rc=$?
+check "init lint rejects removing the marker while lines are empty" "[ $rc -ne 0 ] && printf '%s' \"\$out\" | grep -q 'marker was removed'" "$out"
+rm -f docs/standards/stack.md.bak
+
 printf '\n%s passed, %s failed\n' "$pass" "$fail"
 [ "$fail" -eq 0 ]
