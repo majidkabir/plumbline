@@ -1,14 +1,70 @@
 # plumbline
 
-A Claude Code plugin that takes a new piece of software from raw requirements
-to reviewed pull requests, one human-approved deliverable at a time.
+A Claude Code plugin with two tracks:
+
+- **Task track** (`/plumbline:task`): give it one task with acceptance
+  criteria for a Spring Boot service, get a pull request back. No person in
+  the loop until the PR.
+- **Requirements track** (`/plumbline:req-*`): takes a new piece of software
+  from raw requirements to reviewed deliverables, one human-approved step at a
+  time.
+
+## Task track
+
+For teams where nobody has time, or the depth, to review a plan or every line
+of AI-written code. Instead of asking people to judge, the run proves what it
+can with checks that fail the build, and points a senior at what it cannot.
+
+```
+task.md (your acceptance criteria)
+  -> plan            -> plan review        (separate agent, max 2 revisions)
+  -> failing tests   -> test review        (separate agent) -> tests frozen
+  -> code            -> build, ArchUnit, mutation score, migration checks
+  -> code review + security review          (separate agents, max 2 revisions)
+  -> risk score      -> pull request
+```
+
+| Command | What it does |
+|---|---|
+| `/plumbline:task-init` | Once per repo: task policy, ArchUnit rules, pitest, Testcontainers, API contract test. Opens a PR a senior merges. |
+| `/plumbline:task <ID>` | Builds `docs/tasks/<ID>/task.md` into a pull request. |
+
+What the script enforces, not the model:
+
+- **Every acceptance criterion has a test**, named `acN_...`, that fails
+  before the code exists and passes after. A test that passes too early is
+  rejected: it tests nothing new.
+- **Tests are frozen** once reviewed. The implementer cannot weaken them. A
+  test it believes is wrong goes to the test reviewer as a dispute, once.
+- **Full build** with every existing test and the ArchUnit rules.
+- **Mutation score** (pitest) on the changed classes; surviving mutants are
+  listed on the PR.
+- **Migrations**: applied Flyway migrations are never edited, new versions
+  come last, destructive SQL is flagged.
+- **API contract**: breaking OpenAPI changes are flagged (openapi-diff).
+- **Policy from the default branch**: a run cannot loosen its own rules.
+
+It never stops to ask. An unclear point gets the safest default, and the PR
+lists it under "decided without the task owner". The PR is labelled
+`plumbline: low risk` or `plumbline: needs senior review` with the exact
+files and reasons (migrations, security, API, build files, size, files outside
+the plan, weak tests, reviewer notes). A run that cannot reach a correct change
+opens a draft PR labelled `plumbline: blocked` that says why. Merging stays
+with your reviewers.
+
+Setup: `/plumbline:task-init`, review and merge its PR, then copy
+`docs/tasks/TEMPLATE.md` to `docs/tasks/<ID>/task.md`, write the acceptance
+criteria and run `/plumbline:task <ID>`. Integration tests need Docker.
+
+## Requirements track
 
 Every command does one step, writes one deliverable, opens it as a pull
 request and stops. Merging the PR is the approval. The next command refuses to
 run until the previous deliverable is merged.
 
-**Status:** Stage 1 (requirements analysis) works. Stages 2 to 8 are designed
-in [docs/workflow.md](docs/workflow.md) and not built yet.
+**Status:** Stage 1 (requirements analysis) works. Stages 2 to 7 are designed
+in [docs/workflow.md](docs/workflow.md) and not built yet; stage 8, the build
+loop, is the task track above.
 
 ## Install
 
@@ -17,10 +73,11 @@ In the project you want to build:
 ```
 /plugin marketplace add majidkabir/plumbline
 /plugin install plumbline@plumbline
-/plumbline:init
+/plumbline:task-init     # task track
+/plumbline:init          # requirements track
 ```
 
-`init` adds the marketplace to `.claude/settings.json`, so the rest of the team
+Both add the marketplace to `.claude/settings.json`, so the rest of the team
 gets the plugin when they open the project.
 
 You need git, a POSIX shell (Git Bash on Windows) and, for automatic pull
@@ -84,8 +141,9 @@ To change the defaults for every new project, fork this repo, edit
 .claude-plugin/marketplace.json
 plugins/plumbline/
   skills/      one per command
-  agents/      analyst, critic, feasibility checker, fresh eyes, clarifier, acceptance writer
+  agents/      requirements: analyst, critic, feasibility checker, fresh eyes, clarifier, acceptance writer
+               tasks: planner, plan reviewer, test writer, test reviewer, implementer, code reviewer, security reviewer
   hooks/       gate hook
-  scripts/     plumbline.sh (gates, branches, PRs), lint.awk (format checks)
-  templates/   default standards, PR review checklists
+  scripts/     plumbline.sh and lint.awk (requirements), task.sh and task-lint.awk (tasks)
+  templates/   default standards, task policy, Spring Boot setup files, PR review checklists
 ```
