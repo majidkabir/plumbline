@@ -13,6 +13,7 @@
 # usage: task.sh <command> [task-id] [arg]
 #   check                      policy approved? (used by the gate hook)
 #   init                       copy the policy and task template into the project
+#   policy  <key>              print a policy value (read from the default branch)
 #   setup-begin                branch for /plumbline:task-init
 #   setup-finish               commit, push and open the setup PR
 #   begin   <id>               create or resume branch plumbline/task-<id>
@@ -537,6 +538,9 @@ cmd_risk() {
     rm -f "$old"
   fi
 
+  grep -q '^Source: .*acceptance criteria drafted by the run' "$(D)/task.md" 2>/dev/null &&
+    add "the issue had no acceptance criteria; the run drafted them: check them in \`$(D)/task.md\`"
+
   if [ -f "$(D)/decisions.md" ]; then
     grep '^- Q-' "$(D)/decisions.md" | sed 's/^- //' > "${TMPDIR:-/tmp}/plumbline-$ID-d"
     while IFS= read -r q; do add "decided without the task owner: $q"; done < "${TMPDIR:-/tmp}/plumbline-$ID-d"
@@ -710,6 +714,7 @@ cmd=${1:-}; ID=${2:-}
 case "$cmd" in
   check) root; cmd_check ;;
   init)  root; cmd_init ;;
+  policy) root; refresh; BASE=$(base_ref); [ -n "$ID" ] || die "usage: task.sh policy <key>"; conf "$ID" ;;
   setup-begin)  root; cmd_setup_begin ;;
   setup-finish) root; cmd_setup_finish ;;
   begin|lint|review|decide|red|freeze|unfreeze|green|risk|finish|abort|status)
@@ -730,5 +735,5 @@ case "$cmd" in
       abort)    cmd_abort "${3:-}" ;;
       status)   cmd_status ;;
     esac ;;
-  *) die "usage: task.sh <check|init|setup-begin|setup-finish|begin|lint|review|decide|red|freeze|unfreeze|green|risk|finish|abort|status> [task-id] [arg]" ;;
+  *) die "usage: task.sh <check|init|policy|setup-begin|setup-finish|begin|lint|review|decide|red|freeze|unfreeze|green|risk|finish|abort|status> [task-id] [arg]" ;;
 esac

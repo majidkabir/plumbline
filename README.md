@@ -28,6 +28,14 @@ task.md (your acceptance criteria)
 |---|---|
 | `/plumbline:task-init` | Once per repo: task policy, ArchUnit rules, pitest, Testcontainers, API contract test. Opens a PR a senior merges. |
 | `/plumbline:task <ID>` | Builds `docs/tasks/<ID>/task.md` into a pull request. |
+| `/plumbline:task <JIRA-KEY>` | Same, starting from a Jira issue (key or link) when a Jira MCP server is connected. |
+
+**From Jira.** With a Jira MCP server connected (Atlassian's remote server or
+any other), `/plumbline:task ORD-142` fetches the issue, saves it as
+`docs/tasks/ORD-142/jira.md`, and copies its acceptance criteria word for word
+into `task.md`. If the issue has none, the run drafts them and the PR says so
+(senior review). When the PR is open, the issue gets a comment with the link
+and the risk, and moves to `jira_transition` from the policy if you set one.
 
 What the script enforces, not the model:
 
