@@ -97,9 +97,24 @@ In the project you want to build:
 Both add the marketplace to `.claude/settings.json`, so the rest of the team
 gets the plugin when they open the project.
 
-You need git, a POSIX shell (Git Bash on Windows) and, for automatic pull
-requests, the GitHub CLI `gh`. Without a remote it works in local mode: merging
-the step's branch into `main` is the approval.
+You need git and a POSIX shell (Git Bash on Windows). For automatic pull
+requests: the GitHub CLI `gh` when origin is on github.com, or the Azure CLI
+`az` with the `azure-devops` extension when it is on Azure DevOps
+(`dev.azure.com` or `*.visualstudio.com`). Without one, the branch is pushed and
+you open the PR by hand. Without a remote it works in local mode: merging the
+step's branch into `main` is the approval.
+
+**Branch names.** Branches are named `plumbline/<step>-<time>` and
+`plumbline/task-<ID>`. If your repo requires another prefix, set it once:
+`git config plumbline.branchPrefix feature/`.
+
+**Files your tooling keeps changed.** If a hook or team kit keeps files
+modified or untracked in the working tree (`.claude/`, `.mcp.json`,
+`CLAUDE.md`), you don't need to stash them. `begin` records them, leaves them
+alone and never commits them. Only a file that changes after `begin` counts
+against the step.
+
+**Tests:** `sh tests/run.sh`.
 
 ## Stage 1: requirements
 
