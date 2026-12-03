@@ -13,6 +13,7 @@
 # usage: task.sh <command> [task-id] [arg]
 #   check                      policy approved? (used by the gate hook)
 #   init                       copy the policy and task template into the project
+#   policy  <key>              print a policy value (read from the default branch)
 #   setup-begin                branch for /plumbline:task-init
 #   setup-finish               commit, push and open the setup PR
 #   begin   <id>               create or resume branch plumbline/task-<id>
@@ -109,8 +110,8 @@ STATE() { say "$TASKS/$ID/.state"; }
 
 st_get() { [ -f "$(STATE)" ] && awk -F= -v k="$1" '$1 == k { v = substr($0, length(k) + 2) } END { print v }' "$(STATE)"; }
 st_set() {
-  f=$(STATE); touch "$f"
-  awk -F= -v k="$1" -v v="$2" '$1 != k { print } END { print k "=" v }' "$f" > "$f.tmp" && mv "$f.tmp" "$f"
+  _sf=$(STATE); touch "$_sf"
+  awk -F= -v k="$1" -v v="$2" '$1 != k { print } END { print k "=" v }' "$_sf" > "$_sf.tmp" && mv "$_sf.tmp" "$_sf"
 }
 
 need_task() {
@@ -293,15 +294,81 @@ cmd_lint() {
   esac
 }
 
+# A code or security finding counts only if its proof test fails now. Proof
+# tests are full Spring Boot tests through the service's real entry points,
+# with no mocks. Proven ones are committed and frozen (the fix must make them
+# pass); findings whose proof passes are dropped, and so are their files.
+# Prints the effective verdict: pass or revise.
+check_proofs() {
+  kind=$1; f="$(D)/review-$kind.md"
+  list="${TMPDIR:-/tmp}/plumbline-$ID-proofs"
+  awk -v mode=proofs -v kind="$kind" -f "$LINT" "$f" > "$list"
+  if [ ! -s "$list" ]; then say pass; return; fi
+  fz=$(st_get frozen); bad=""
+  while IFS="$(printf '\t')" read -r fid cls m; do
+    tf=$(test_file_of "$cls")
+    if [ -z "$tf" ]; then bad="$bad
+  $fid: no source file for $cls"; continue; fi
+    [ -n "$fz" ] && git cat-file -e "$fz:$tf" 2>/dev/null && bad="$bad
+  $fid: $tf existed before; a proof is a new *ProofTest class"
+    grep -q '@SpringBootTest' "$tf" || bad="$bad
+  $fid: $tf must be a @SpringBootTest that goes through the real API (MockMvc, WebTestClient, TestRestTemplate or a Kafka topic)"
+    grep -qE '@MockBean|@MockitoBean|@SpyBean|@MockitoSpyBean|Mockito\.|@Mock[^a-zA-Z]|[^a-zA-Z]mock\(' "$tf" && bad="$bad
+  $fid: $tf uses mocks; a proof runs against real infrastructure (Testcontainers)"
+  done < "$list"
+  [ -z "$bad" ] || die "proof tests break the rules:$bad
+Fix the proof tests or drop the findings, then run review again."
+
+  classes=$(cut -f2 "$list" | sort -u | paste -sd, -)
+  cmd=$(fill "$(conf test_compile './mvnw -B -q test-compile')" "$classes" "")
+  run proof-compile "$cmd" >&2 || { show_log "$RUN_FAILED_LOG" >&2; die "proof tests do not compile."; }
+  glob=$(conf test_reports '*/target/surefire-reports/TEST-*.xml')
+  find . -path "$glob" -type f -exec rm -f {} + 2>/dev/null
+  run proofs "$(fill "$(conf test_run './mvnw -B -q test -Dtest={tests} -Dsurefire.failIfNoSpecifiedTests=false')" "$classes" "")" >&2 || :
+  res="${TMPDIR:-/tmp}/plumbline-$ID-proofres"
+  find . -path "$glob" -type f -print | while IFS= read -r x; do cat "$x"; done | awk -v mode=junit -f "$LINT" > "$res"
+
+  proven=0; keep=""
+  while IFS="$(printf '\t')" read -r fid cls m; do
+    st=$(awk -F'\t' -v c="$cls" -v m="$m" '($1 == c || index($1, c "$") == 1) && ($2 == m || index($2, m "(") == 1 || index($2, m "[") == 1) { s = (s == "fail" ? s : $3) } END { print s }' "$res")
+    if [ "$st" = fail ]; then
+      proven=$((proven + 1)); keep="$keep $cls"
+      printf -- '- %s (%s review): `%s#%s` failed before the fix\n' "$fid" "$kind" "$cls" "$m" >> "$(D)/proofs.md"
+      say "proven: $fid ($cls#$m fails)" >&2
+    else
+      say "dropped: $fid (${st:-did not run}: the proof does not show a problem)" >&2
+    fi
+  done < "$list"
+
+  for cls in $(cut -f2 "$list" | sort -u); do
+    tf=$(test_file_of "$cls")
+    case " $keep " in *" $cls "*) git add -- "$tf" ;; *) rm -f "$tf" ;; esac
+  done
+  if [ "$proven" -gt 0 ]; then
+    git diff --cached --quiet || git commit -q -m "test($ID): proof tests for $kind review findings"
+    st_set frozen "$(git rev-parse HEAD)"
+    say revise
+  else
+    say pass
+  fi
+}
+
 cmd_review() { # review <kind>: lint, count the round, say what to do next
   kind=$1
   case "$kind" in plan|tests|code|security) : ;; *) die "review kind must be plan, tests, code or security" ;; esac
   BASE=$(base_ref); on_branch
-  f="$(D)/review-$kind.md"
-  [ -f "$f" ] || die "missing $f"
-  out=$(awk -v mode=review -f "$LINT" "$f") || { say "$out"; die "the review is not in the required format."; }
+  rf="$(D)/review-$kind.md"
+  [ -f "$rf" ] || die "missing $rf"
+  out=$(awk -v mode=review -v kind="$kind" -f "$LINT" "$rf") || { say "$out"; die "the review is not in the required format."; }
   say "$out"
   v=$(printf '%s\n' "$out" | sed -n 's/^verdict: \([a-z]*\).*/\1/p')
+  case "$kind" in code|security) if [ "$v" != ask ]; then v=$(check_proofs "$kind") || exit 1; fi ;; esac
+  st_set "reviewed_$kind" "$(git rev-parse HEAD)"
+  # keep every round's "Needs human" items; a later round overwrites the review file
+  awk -v mode=human -v kind="$kind" -f "$LINT" "$rf" | while IFS= read -r h; do
+    line="$kind reviewer: $h"
+    grep -qxF -- "$line" "$(D)/human.md" 2>/dev/null || printf '%s\n' "$line" >> "$(D)/human.md"
+  done
   n=$(( $(st_get "rounds_$kind" | sed 's/^$/0/') + 1 )); st_set "rounds_$kind" "$n"
   max=$(conf max_review_rounds 2)
   case "$v" in
@@ -312,7 +379,7 @@ cmd_review() { # review <kind>: lint, count the round, say what to do next
         st_set "exhausted_$kind" yes
         say "next: exhausted ($kind review failed $n times; the limit is $max revisions)"
       else
-        say "next: revise (round $n of $max)"
+        say "next: revise (round $n of $max). The next $kind review checks only the fix: git diff $(st_get "reviewed_$kind")"
       fi ;;
   esac
 }
@@ -527,6 +594,16 @@ cmd_risk() {
   sql=$(destructive_sql | paste -sd' ' -)
   [ -n "$sql" ] && add "migration may lose data or lock a large table: $sql"
 
+  mlint=$(conf migration_lint '')
+  if [ -n "$mlint" ]; then
+    new=$(git diff --name-only --diff-filter=A "$base" HEAD | while IFS= read -r p; do is_migration "$p" && case "$p" in *.sql) say "$p" ;; esac; done | paste -sd' ' -)
+    if [ -n "$new" ]; then
+      c=$(printf '%s\n' "$mlint" | awk -v f="$new" '{ gsub(/\{files\}/, f); print }')
+      if run migration-lint "$c"; then say "ok: migration lint"
+      else add "migration lint (squawk) found problems in $new: $(grep -E 'warning|error' "$RUN_FAILED_LOG" | head -5 | tr '\n' ' ')"; fi
+    fi
+  fi
+
   spec=$(conf api_spec ''); dcmd=$(conf api_diff '')
   if [ -n "$spec" ] && [ -n "$dcmd" ] && git cat-file -e "$base:$spec" 2>/dev/null && ! git diff --quiet "$base" HEAD -- "$spec"; then
     old="$(D)/.api-base-${spec##*/}"
@@ -537,6 +614,9 @@ cmd_risk() {
     rm -f "$old"
   fi
 
+  grep -q '^Source: .*acceptance criteria drafted by the run' "$(D)/task.md" 2>/dev/null &&
+    add "the issue had no acceptance criteria; the run drafted them: check them in \`$(D)/task.md\`"
+
   if [ -f "$(D)/decisions.md" ]; then
     grep '^- Q-' "$(D)/decisions.md" | sed 's/^- //' > "${TMPDIR:-/tmp}/plumbline-$ID-d"
     while IFS= read -r q; do add "decided without the task owner: $q"; done < "${TMPDIR:-/tmp}/plumbline-$ID-d"
@@ -544,10 +624,10 @@ cmd_risk() {
 
   for k in plan tests code security; do
     [ "$(st_get "exhausted_$k")" = yes ] && add "the $k review still had blocker or major findings after the last allowed revision"
-    f="$(D)/review-$k.md"; [ -f "$f" ] || continue
-    awk -v mode=human -f "$LINT" "$f" | while IFS= read -r h; do say "$k reviewer: $h"; done > "${TMPDIR:-/tmp}/plumbline-$ID-h"
-    while IFS= read -r h; do add "$h"; done < "${TMPDIR:-/tmp}/plumbline-$ID-h"
   done
+  if [ -f "$(D)/human.md" ]; then
+    while IFS= read -r h; do add "$h"; done < "$(D)/human.md"
+  fi
   [ -n "$(st_get disputes | sed 's/^0$//')" ] && add "a test was changed after freezing, after an upheld dispute: check the test still matches its acceptance criterion"
 
   if [ -n "$reasons" ]; then level=high; else level=low; fi
@@ -600,6 +680,10 @@ cmd_finish() {
     say "### Checks"
     say
     cat "$(D)/checks.md"
+    if [ -f "$(D)/proofs.md" ]; then
+      say; say "Review findings proven by a failing test, then fixed (the tests stay as regression tests):"; say
+      cat "$(D)/proofs.md"
+    fi
     say
     minors=$(for k in plan tests code security; do f="$(D)/review-$k.md"; [ -f "$f" ] && awk -v mode=minor -f "$LINT" "$f"; done)
     if [ -n "$minors" ]; then
@@ -710,6 +794,7 @@ cmd=${1:-}; ID=${2:-}
 case "$cmd" in
   check) root; cmd_check ;;
   init)  root; cmd_init ;;
+  policy) root; refresh; BASE=$(base_ref); [ -n "$ID" ] || die "usage: task.sh policy <key>"; conf "$ID" ;;
   setup-begin)  root; cmd_setup_begin ;;
   setup-finish) root; cmd_setup_finish ;;
   begin|lint|review|decide|red|freeze|unfreeze|green|risk|finish|abort|status)
@@ -730,5 +815,5 @@ case "$cmd" in
       abort)    cmd_abort "${3:-}" ;;
       status)   cmd_status ;;
     esac ;;
-  *) die "usage: task.sh <check|init|setup-begin|setup-finish|begin|lint|review|decide|red|freeze|unfreeze|green|risk|finish|abort|status> [task-id] [arg]" ;;
+  *) die "usage: task.sh <check|init|policy|setup-begin|setup-finish|begin|lint|review|decide|red|freeze|unfreeze|green|risk|finish|abort|status> [task-id] [arg]" ;;
 esac

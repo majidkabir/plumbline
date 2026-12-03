@@ -28,6 +28,14 @@ task.md (your acceptance criteria)
 |---|---|
 | `/plumbline:task-init` | Once per repo: task policy, ArchUnit rules, pitest, Testcontainers, API contract test. Opens a PR a senior merges. |
 | `/plumbline:task <ID>` | Builds `docs/tasks/<ID>/task.md` into a pull request. |
+| `/plumbline:task <JIRA-KEY>` | Same, starting from a Jira issue (key or link) when a Jira MCP server is connected. |
+
+**From Jira.** With a Jira MCP server connected (Atlassian's remote server or
+any other), `/plumbline:task ORD-142` fetches the issue, saves it as
+`docs/tasks/ORD-142/jira.md`, and copies its acceptance criteria word for word
+into `task.md`. If the issue has none, the run drafts them and the PR says so
+(senior review). When the PR is open, the issue gets a comment with the link
+and the risk, and moves to `jira_transition` from the policy if you set one.
 
 What the script enforces, not the model:
 
@@ -36,11 +44,20 @@ What the script enforces, not the model:
   rejected: it tests nothing new.
 - **Tests are frozen** once reviewed. The implementer cannot weaken them. A
   test it believes is wrong goes to the test reviewer as a dispute, once.
-- **Full build** with every existing test and the ArchUnit rules.
+- **Full build** with every existing test, ArchUnit rules and SpotBugs with
+  FindSecBugs (existing findings baselined, so only new code is held to it).
+- **Review findings need proof.** A code or security reviewer's blocker or
+  major finding only counts with a new `*ProofTest`: a `@SpringBootTest`
+  through the real API, on Testcontainers, no mocks. The script runs it: if it
+  passes, the finding is dropped; if it fails, the test is frozen and the fix
+  must make it pass. One full review, then one that checks only the fix. No
+  follow-up tasks are created; only security, data-loss and breaking-change
+  concerns a test cannot settle go to a senior.
 - **Mutation score** (pitest) on the changed classes; surviving mutants are
   listed on the PR.
 - **Migrations**: applied Flyway migrations are never edited, new versions
-  come last, destructive SQL is flagged.
+  come last, destructive SQL is flagged, and new Postgres migrations go
+  through Squawk.
 - **API contract**: breaking OpenAPI changes are flagged (openapi-diff).
 - **Policy from the default branch**: a run cannot loosen its own rules.
 

@@ -20,7 +20,8 @@ the user, if any: $ARGUMENTS
 4. Policy. In `docs/standards/task-policy.conf`:
    - For Gradle, switch to the commented Gradle commands.
    - If there is no `mvnw`/`gradlew`, use `mvn`/`gradle`.
-   - Set `migrations` to where migrations really are.
+   - Set `migrations` to where migrations really are. If the database is not
+     Postgres, empty `migration_lint` (Squawk only reads Postgres SQL).
    - Without springdoc and without a committed OpenAPI file, leave `api_spec`
      empty. With a committed contract file, point `api_spec` at it.
    Leave the human_path list as it is unless a path clearly does not exist in
@@ -29,7 +30,9 @@ the user, if any: $ARGUMENTS
    into `.claude/settings.json` (create it if needed, keep existing keys), so
    the whole team gets the plugin when they open the repository.
 5. Build file. Add what `maven-setup.xml` (or `gradle-setup.gradle`) shows:
-   ArchUnit and pitest with the JUnit 5 plugin. If the project already has a
+   ArchUnit, SpotBugs with FindSecBugs, and pitest with the JUnit 5 plugin.
+   Run SpotBugs once; put every existing finding in `spotbugs-baseline.xml`
+   (one `<Match>` per class and bug pattern) so only new code is held to it. If the project already has a
    newer version of either, keep it. Add `spring-boot-testcontainers` and the
    Testcontainers modules for the database (and Kafka) if they are missing,
    using the version the Spring Boot BOM manages.

@@ -1,8 +1,8 @@
 ---
 name: task
-description: Build one task of a Spring Boot service from its acceptance criteria to a pull request, with no person in the loop - plan, independent plan review, failing tests, test review, code, code and security review, risk score, PR. Usage /plumbline:task <TASK-ID>.
+description: Build one task of a Spring Boot service from its acceptance criteria to a pull request, with no person in the loop - plan, independent plan review, failing tests, test review, code, code and security review, risk score, PR. Takes a task file id or a Jira issue key or link. Usage /plumbline:task <TASK-ID | JIRA-KEY | Jira URL>.
 disable-model-invocation: true
-argument-hint: <TASK-ID>
+argument-hint: <TASK-ID | JIRA-KEY | Jira URL>
 allowed-tools: Bash(${CLAUDE_PLUGIN_ROOT}/scripts/task.sh *)
 ---
 
@@ -11,7 +11,9 @@ Gate: !`"${CLAUDE_PLUGIN_ROOT}"/scripts/task.sh check`
 You coordinate one task run. You run the script and launch subagents; you
 never write the plan, tests, code or reviews yourself, and you never edit a
 file the subagents produced. Every writer is checked by a different agent and
-by the script. The task id is the first word of: $ARGUMENTS
+by the script. The input is: $ARGUMENTS
+The task id is its first word, or the issue key in it if it is a Jira link
+(`https://acme.atlassian.net/browse/ORD-142` -> `ORD-142`).
 
 **Never stop to ask the user anything.** Questions get their Default applied
 and are flagged on the PR. If the run cannot reach a correct change, it ends
@@ -23,9 +25,21 @@ means: after N failed tries, go to step 6 with the last error as the reason.
 
 ## 1. Start
 
-Run `S begin <id>`. If it fails because `docs/tasks/<id>/task.md` is missing or
-malformed, tell the user the error in one line and stop: that file is theirs
-to write (template: `docs/tasks/TEMPLATE.md`). This is the only stop.
+If `docs/tasks/<id>/task.md` exists, use it. Otherwise, if the session has a
+Jira tool (for example Atlassian's `getJiraIssue`, or `jira_get_issue`):
+
+1. Fetch issue `<id>` with its description, acceptance criteria field if the
+   project has one, status, and comments.
+2. Write what it returned, unchanged, to `docs/tasks/<id>/jira.md`: summary,
+   description, acceptance criteria, then the comments with author and date.
+   This is the record of what was asked.
+3. Launch `plumbline:task-intake`: "Write docs/tasks/<id>/task.md from
+   docs/tasks/<id>/jira.md, following your instructions."
+
+Run `S begin <id>`. If it fails because there is no task file and no Jira
+tool, or the task is malformed, tell the user the error in one line and stop:
+the task is theirs to write (template: `docs/tasks/TEMPLATE.md`). This is the
+only stop.
 
 ## 2. Plan
 
@@ -77,21 +91,40 @@ to write (template: `docs/tasks/TEMPLATE.md`). This is the only stop.
    same time, each with "Review the implementation of task <id>, following
    your instructions." Then run `S review <id> code` and `S review <id> security`.
    - both `proceed`: go to step 5.
-   - any `revise`: send the failing review files to the implementer, run
-     `S green <id>` until it passes, and review again with fresh reviewers
-     (only the ones that did not pass).
+   - any `revise`: one or more findings were proven by a failing ProofTest,
+     now frozen. Send the failing review files to the implementer, run
+     `S green <id>` until it passes (the proofs must pass too), and review
+     again with fresh reviewers, only the ones that did not pass, telling them:
+     "Second round: check only the fix, `git diff <sha>` as the review step
+     printed, and whether the proven findings are fixed. Raise nothing new
+     unless the fix itself introduced it."
+   - findings the script dropped (their proof passed) need no action.
    - any `decide`: run `S decide <id> code` (or `security`), tell the
      implementer to apply the defaults, green, review again.
    - `exhausted`: go to step 5 anyway; the PR opens as a draft.
 
 ## 5. Pull request
 
-Run `S risk <id>`, then `S finish <id>`.
+Run `S risk <id>`, then `S finish <id>`. Then step 7.
 
 ## 6. Blocked
 
 Run `S abort <id> "<reason>"`. It opens a draft PR with the reason and the
-last reviews.
+last reviews. Then step 7.
+
+## 7. Jira
+
+Only when the task came from Jira (`docs/tasks/<id>/jira.md` exists) and the
+session has a Jira tool:
+
+1. Add a comment to the issue: the pull request link, the risk level and its
+   reasons (from `risk.md`), and the decisions made without the task owner
+   (from `decisions.md`, if any). Plain text, a few lines.
+2. Run `S policy jira_transition`. If it prints a status name and the run
+   ended in a ready PR, move the issue to that status (look up the matching
+   transition first). For a blocked or draft run, do not move it.
+
+If a Jira call fails, say so in the report; the pull request stands.
 
 ## Report
 
