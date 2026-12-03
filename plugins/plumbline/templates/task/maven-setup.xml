@@ -7,6 +7,8 @@
 <archunit.version>1.4.2</archunit.version>
 <pitest.version>1.25.7</pitest.version>
 <pitest-junit5.version>1.2.3</pitest-junit5.version>
+<spotbugs-maven-plugin.version>4.9.3.1</spotbugs-maven-plugin.version>
+<findsecbugs.version>1.14.0</findsecbugs.version>
 
 <!-- 2. In <dependencies> -->
 <dependency>
@@ -16,7 +18,33 @@
   <scope>test</scope>
 </dependency>
 
-<!-- 3. In <build><plugins> -->
+<!-- 3. In <build><plugins>: SpotBugs with FindSecBugs fails `verify` on bugs
+     and security issues. Existing findings go in spotbugs-baseline.xml so only
+     new code is held to it. -->
+<plugin>
+  <groupId>com.github.spotbugs</groupId>
+  <artifactId>spotbugs-maven-plugin</artifactId>
+  <version>${spotbugs-maven-plugin.version}</version>
+  <configuration>
+    <effort>Max</effort>
+    <threshold>Medium</threshold>
+    <excludeFilterFile>spotbugs-baseline.xml</excludeFilterFile>
+    <plugins>
+      <plugin>
+        <groupId>com.h3xstream.findsecbugs</groupId>
+        <artifactId>findsecbugs-plugin</artifactId>
+        <version>${findsecbugs.version}</version>
+      </plugin>
+    </plugins>
+  </configuration>
+  <executions>
+    <execution>
+      <goals><goal>check</goal></goals>
+    </execution>
+  </executions>
+</plugin>
+
+<!-- and pitest: -->
 <plugin>
   <groupId>org.pitest</groupId>
   <artifactId>pitest-maven</artifactId>

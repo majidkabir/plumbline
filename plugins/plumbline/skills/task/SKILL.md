@@ -91,9 +91,14 @@ only stop.
    same time, each with "Review the implementation of task <id>, following
    your instructions." Then run `S review <id> code` and `S review <id> security`.
    - both `proceed`: go to step 5.
-   - any `revise`: send the failing review files to the implementer, run
-     `S green <id>` until it passes, and review again with fresh reviewers
-     (only the ones that did not pass).
+   - any `revise`: one or more findings were proven by a failing ProofTest,
+     now frozen. Send the failing review files to the implementer, run
+     `S green <id>` until it passes (the proofs must pass too), and review
+     again with fresh reviewers, only the ones that did not pass, telling them:
+     "Second round: check only the fix, `git diff <sha>` as the review step
+     printed, and whether the proven findings are fixed. Raise nothing new
+     unless the fix itself introduced it."
+   - findings the script dropped (their proof passed) need no action.
    - any `decide`: run `S decide <id> code` (or `security`), tell the
      implementer to apply the defaults, green, review again.
    - `exhausted`: go to step 5 anyway; the PR opens as a draft.
