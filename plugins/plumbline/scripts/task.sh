@@ -1,16 +1,23 @@
 #!/bin/sh
 # plumbline task track — deterministic backbone of /plumbline:task.
 #
-# Takes one task with acceptance criteria to a pull request:
-#   plan -> plan review -> failing tests (red) -> test review -> code (green)
-#   -> code and security review -> risk score -> pull request.
+# Takes one task with acceptance criteria to a pull request, with no person
+# in the loop:
+#   writer: plan + failing tests -> test reviewer -> tests frozen
+#   writer: code -> build, mutation score, migration checks
+#   code reviewer (findings count only with a failing proof test) -> risk -> PR
 #
-# Everything a model could get wrong or talk its way around is decided here:
-# acceptance-criteria coverage, that tests fail before the code exists, that
-# tests are not edited once frozen, the build, mutation score, review rounds
-# and the risk rules that decide whether the PR needs a senior reviewer.
+# One writer session does all edits (plan, tests, code, fixes); reviewers run
+# with a fresh context and only read. `run` drives every step with `claude -p`
+# and structured output; nothing here depends on a model following a script.
+# What a model could get wrong or talk its way around is decided here:
+# acceptance-criteria coverage, tests that fail before the code exists, frozen
+# tests (blocked by a hook while coding, checked again after), the build,
+# mutation score, proof for review findings, round limits and the risk rules.
 #
 # usage: task.sh <command> [task-id] [arg]
+#   run     <id>               the whole task, start to pull request (resumable)
+#   stats                      runs so far: time, cost, rounds, risk, changed after the PR?
 #   check                      policy approved? (used by the gate hook)
 #   init                       copy the policy and task template into the project
 #   policy  <key>              print a policy value (read from the default branch)
@@ -18,19 +25,16 @@
 #   setup-finish               commit, push and open the setup PR
 #   begin   <id>               create or resume branch <prefix>task-<id> (prefix: git config plumbline.branchPrefix, default plumbline/)
 #   lint    <id> task|plan     format checks
-#   review  <id> plan|tests|code|security   check a review, count the round, say what next
-#   decide  <id> plan|plan-review|tests|code|security   take every open question's Default
 #   red     <id>               tests compile and fail as the plan says (check only)
 #   freeze  <id>               after the test review passes: red again, commit, freeze
-#   unfreeze <id>              allow one test fix after an upheld dispute
 #   green   <id>               frozen tests untouched, all pass, full build, mutation score
 #   risk    <id>               score the change against the policy
 #   finish  <id> [title]       commit, push, open the pull request
 #   abort   <id> <reason>      open a draft PR that names why the run stopped
 #   status  <id>               where the task stands
 #
-# POSIX sh + awk + git. gh (GitHub) or az (Azure DevOps) is optional, used to
-# open the PR. Files other tooling keeps changed in the working tree are
+# POSIX sh + awk + git + jq, and the claude CLI for `run`. gh (GitHub) or az
+# (Azure DevOps) is optional, used to open the PR. Files other tooling keeps changed in the working tree are
 # recorded at begin and never committed (see lib.sh).
 
 set -u
@@ -237,12 +241,25 @@ check_migrations() {
   :
 }
 
-destructive_sql() { # lines in new migrations that can lose data or fail on a filled table
+# Migration changes a senior should look at, for SQL and Liquibase
+# YAML/XML/JSON alike: destructive statements in new or changed files, and
+# edits to existing changelogs beyond added includes (an edited applied
+# changeset fails Liquibase's checksum validation in every environment).
+risky_migrations() {
   base=$(st_get base)
-  for p in $(git diff --name-only --diff-filter=A "$base" HEAD); do
+  git diff --name-status "$base" HEAD 2>/dev/null | while IFS="$(printf '\t')" read -r st p rest; do
     is_migration "$p" || continue
-    grep -niE 'drop[[:space:]]+(table|column|schema|index)|rename[[:space:]]+(to|column)|alter[[:space:]]+column.*[[:space:]]type[[:space:]]|truncate|set[[:space:]]+not[[:space:]]+null|add[[:space:]].*not[[:space:]]+null|delete[[:space:]]+from[^;]*;|update[[:space:]][^;]*;' "$p" 2>/dev/null |
-      grep -viE 'default|where' | head -5 | awk -v f="$p" '{ print "`" f ":" $0 "`" }'
+    case "$st" in
+      A) src=$(cat "$p" 2>/dev/null) ;;
+      M) src=$(git diff "$base" HEAD -- "$p" | sed -n 's/^+[^+]//p')
+         if git diff "$base" HEAD -- "$p" | grep -q '^-[^-]'; then say "\`$p\`: an existing changelog lost or changed lines"; fi
+         if git diff "$base" HEAD -- "$p" | sed -n 's/^+[^+]//p' | grep -qviE 'include|^[[:space:]]*(-|<|\}|\]|,)?[[:space:]]*$|databaseChangeLog'; then
+           [ -z "$(ver_of "$p")" ] && say "\`$p\`: an existing changelog got new content (if it edits an applied changeset, checksums fail)"
+         fi ;;
+      *) say "\`$p\`: an existing migration was removed or renamed"; continue ;;
+    esac
+    printf '%s\n' "$src" | grep -niE 'drop[[:space:]]*(table|column|schema|index)|dropTable|dropColumn|dropIndex|dropForeignKey|rename[[:space:]]+(to|column)|renameTable|renameColumn|alter[[:space:]]+column.*[[:space:]]type[[:space:]]|modifyDataType|truncate|set[[:space:]]+not[[:space:]]+null|addNotNullConstraint|add[[:space:]].*not[[:space:]]+null|nullable:[[:space:]]*false|delete[[:space:]]+from|<delete|- delete:|update[[:space:]][a-z_."]+[[:space:]]+set' 2>/dev/null |
+      grep -viE 'default|where' | head -3 | awk -v f="$p" '{ print "`" f ":" $0 "`" }'
   done
 }
 
@@ -307,117 +324,146 @@ cmd_lint() {
 # with no mocks. Proven ones are committed and frozen (the fix must make them
 # pass); findings whose proof passes are dropped, and so are their files.
 # Prints the effective verdict: pass or revise.
-check_proofs() {
-  kind=$1; f="$(D)/review-$kind.md"
-  list="${TMPDIR:-/tmp}/plumbline-$ID-proofs"
-  awk -v mode=proofs -v kind="$kind" -f "$LINT" "$f" > "$list"
-  if [ ! -s "$list" ]; then say pass; return; fi
-  fz=$(st_get frozen); bad=""
-  while IFS="$(printf '\t')" read -r fid cls m; do
-    tf=$(test_file_of "$cls")
-    if [ -z "$tf" ]; then bad="$bad
-  $fid: no source file for $cls"; continue; fi
-    [ -n "$fz" ] && git cat-file -e "$fz:$tf" 2>/dev/null && bad="$bad
-  $fid: $tf existed before; a proof is a new *ProofTest class"
-    grep -q '@SpringBootTest' "$tf" || bad="$bad
-  $fid: $tf must be a @SpringBootTest that goes through the real API (MockMvc, WebTestClient, TestRestTemplate or a Kafka topic)"
-    grep -qE '@MockBean|@MockitoBean|@SpyBean|@MockitoSpyBean|Mockito\.|@Mock[^a-zA-Z]|[^a-zA-Z]mock\(' "$tf" && bad="$bad
-  $fid: $tf uses mocks; a proof runs against real infrastructure (Testcontainers)"
-  done < "$list"
-  [ -z "$bad" ] || die "proof tests break the rules:$bad
-Fix the proof tests or drop the findings, then run review again."
+# ------------------------------------------------------------ claude steps
 
+TMPD() { d="${TMPDIR:-/tmp}/plumbline-$ID"; mkdir -p "$d"; say "$d"; }
+
+# Hook that blocks edits to frozen files while the writer codes (guard-hook.sh).
+guard_settings() {
+  printf '{"hooks":{"PreToolUse":[{"matcher":"Edit|Write|MultiEdit|NotebookEdit|Bash","hooks":[{"type":"command","command":"sh \\"%s/guard-hook.sh\\""}]}]}}' "$SCRIPT_DIR"
+}
+
+add_cost() { # add_cost <key> <usd>: add to a running total in the state
+  st_set "$1" "$(awk -v a="$(st_get "$1")" -v b="${2:-0}" 'BEGIN { printf "%.4f", a + b }')"
+}
+
+# claude_step <who> <prompt-file> <schema-file> <message> [session-to-resume]
+# Runs one headless step. Sets OUT to the structured output (JSON) and SESSION.
+claude_step() {
+  who=$1; sys=$2; schema=$3; msg=$4; resume=${5:-}
+  f="$(TMPD)/$who-$(date +%s).json"
+  bin=$(conf claude claude)
+  perms=$(conf claude_permissions '--permission-mode acceptEdits --permission-prompts none')
+  tools=$(conf claude_tools 'Read,Edit,Write,Glob,Grep,Bash(./mvnw *),Bash(mvn *),Bash(./gradlew *),Bash(gradle *),Bash(git diff *),Bash(git log *),Bash(git status *),Bash(git show *),Bash(ls *),Bash(grep *)')
+  set -- -p "$msg" --output-format json --json-schema "$(cat "$schema")" \
+    --append-system-prompt-file "$sys" --settings "$(guard_settings)" --allowedTools "$tools"
+  [ -n "$resume" ] && set -- "$@" --resume "$resume"
+  say "  claude: $who" >&2
+  # shellcheck disable=SC2086 # perms is a list of flags
+  "$bin" $perms "$@" > "$f" 2> "$f.err" < /dev/null || :
+  if ! OUT=$(jq -ce '.structured_output // empty' "$f" 2>/dev/null) || [ -z "$OUT" ]; then
+    say "claude returned no structured output ($who): $(jq -r '.result // empty' "$f" 2>/dev/null | head -c 400)$(head -c 400 "$f.err")" >&2
+    return 1
+  fi
+  SESSION=$(jq -r '.session_id // empty' "$f")
+  cost=$(jq -r '.total_cost_usd // 0' "$f")
+  case "$who" in writer) st_set cost_writer "$cost" ;; *) add_cost cost_reviews "$cost" ;; esac
+  return 0
+}
+
+# writer <guard> <message>: one step of the single writer session.
+writer() {
+  PLUMBLINE_GUARD=$1; export PLUMBLINE_GUARD
+  claude_step writer "$PLUGIN_ROOT/prompts/writer.md" "$PLUGIN_ROOT/schemas/writer.json" "$2" "$(st_get writer_session)" ||
+    claude_step writer "$PLUGIN_ROOT/prompts/writer.md" "$PLUGIN_ROOT/schemas/writer.json" "$2" "$(st_get writer_session)" ||
+    { unset PLUMBLINE_GUARD; return 1; }
+  unset PLUMBLINE_GUARD
+  st_set writer_session "$SESSION"
+  printf '%s' "$OUT" | jq -r '.decisions[]? | "- " + .question + " Decided: " + .decision' >> "$(D)/decisions.md.new"
+  if [ -s "$(D)/decisions.md.new" ]; then
+    [ -f "$(D)/decisions.md" ] || printf '# Decisions made without the task owner\n\nThe run chose these instead of waiting. Check them in the pull request.\n\n' > "$(D)/decisions.md"
+    grep -vxF -f "$(D)/decisions.md" "$(D)/decisions.md.new" >> "$(D)/decisions.md" 2>/dev/null || :
+  fi
+  rm -f "$(D)/decisions.md.new"
+  WSTATUS=$(printf '%s' "$OUT" | jq -r '.status')
+  WTEXT=$(printf '%s' "$OUT" | jq -r '.dispute // .blocked_reason // .summary // ""')
+  st_set writer_steps $(( $(st_get writer_steps | sed 's/^$/0/') + 1 ))
+  return 0
+}
+
+# review <tests|code> <message>: fresh reviewer; sets VERDICT and FINDINGS (text for the writer)
+review() {
+  kind=$1; who=code-reviewer; [ "$kind" = tests ] && who=test-reviewer
+  claude_step "$who" "$PLUGIN_ROOT/prompts/$who.md" "$PLUGIN_ROOT/schemas/review.json" "$2" ||
+    claude_step "$who" "$PLUGIN_ROOT/prompts/$who.md" "$PLUGIN_ROOT/schemas/review.json" "$2" || return 1
+  rf="$(D)/review-$kind.json"
+  printf '%s\n' "$OUT" | jq . > "$rf"
+  st_set "rounds_$kind" $(( $(st_get "rounds_$kind" | sed 's/^$/0/') + 1 ))
+  # every round's "needs a person" items, kept for the risk report
+  jq -r '.needs_human[]? | .kind + ": " + .note' "$rf" | while IFS= read -r h; do
+    line="$kind reviewer: $h"
+    grep -qxF -- "$line" "$(D)/human.md" 2>/dev/null || printf '%s\n' "$line" >> "$(D)/human.md"
+  done
+  jq -r '.findings[]? | select(.severity == "minor") | "- " + .where + ": " + .problem' "$rf" >> "$(D)/notes.md"
+  if [ "$kind" = code ]; then check_proofs; else
+    FINDINGS=$(jq -r '.findings[]? | select(.severity != "minor") | "- [" + .severity + "] " + .where + ": " + .problem + " Fix: " + .fix' "$rf")
+  fi
+  if [ -n "$FINDINGS" ]; then VERDICT=revise; else VERDICT=pass; fi
+  st_set "verdict_$kind" "$VERDICT"
+  say "  $kind review: $VERDICT"
+}
+
+# A code finding counts only if its proof test fails now. Proof tests are full
+# Spring Boot tests through the real entry points, with no mocks. Proven ones
+# are committed and frozen (the fix must make them pass); findings whose proof
+# passes are dropped and their files deleted; blocker or major findings
+# without a proof become notes. Sets FINDINGS to the proven ones.
+check_proofs() {
+  rf="$(D)/review-code.json"; FINDINGS=""
+  pat='^[a-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*\.[A-Z][A-Za-z0-9_]*ProofTest#[A-Za-z_][A-Za-z0-9_]*$'
+  jq -r --arg p "$pat" '.findings[]? | select(.severity != "minor") | select((.proof // "") | test($p) | not) | "- " + .where + ": " + .problem + " (no proof test)"' "$rf" >> "$(D)/notes.md"
+  list="$(TMPD)/proofs.tsv"
+  jq -r --arg p "$pat" '.findings | to_entries[] | select(.value.severity != "minor") | select((.value.proof // "") | test($p)) | [("F-" + ((.key + 1) | tostring)), (.value.proof | split("#")[0]), (.value.proof | split("#")[1])] | @tsv' "$rf" > "$list"
+  [ -s "$list" ] || return 0
+  fz=$(st_get frozen); keep=""
+  while IFS="$(printf '\t')" read -r fid cls m; do
+    tf=$(test_file_of "$cls"); why=""
+    if [ -z "$tf" ]; then why="no source file for $cls"
+    elif [ -n "$fz" ] && git cat-file -e "$fz:$tf" 2>/dev/null; then why="$tf existed before; a proof is a new class"
+    elif ! grep -q '@SpringBootTest' "$tf"; then why="not a @SpringBootTest through the real API"
+    elif grep -qE '@MockBean|@MockitoBean|@SpyBean|@MockitoSpyBean|Mockito\.|@Mock[^a-zA-Z]|[^a-zA-Z]mock\(' "$tf"; then why="uses mocks"
+    fi
+    if [ -n "$why" ]; then
+      printf -- '- %s: %s (proof rejected: %s)\n' "$fid" "$(jq -r --arg c "$cls" '.findings[] | select((.proof // "") | startswith($c)) | .problem' "$rf" | head -1)" "$why" >> "$(D)/notes.md"
+      awk -F'\t' -v c="$cls" '$2 != c' "$list" > "$list.tmp" && mv "$list.tmp" "$list"
+    fi
+  done < "$list"
+  [ -s "$list" ] || return 0
   classes=$(cut -f2 "$list" | sort -u | paste -sd, -)
-  cmd=$(fill "$(conf test_compile './mvnw -B -q test-compile')" "$classes" "")
-  run proof-compile "$cmd" >&2 || { show_log "$RUN_FAILED_LOG" >&2; die "proof tests do not compile."; }
+  run proof-compile "$(fill "$(conf test_compile './mvnw -B -q test-compile')" "$classes" "")" >&2 || { show_log "$RUN_FAILED_LOG" >&2; say "  proof tests do not compile: all dropped" >&2; : > "$list"; }
   glob=$(conf test_reports '*/target/surefire-reports/TEST-*.xml')
   find . -path "$glob" -type f -exec rm -f {} + 2>/dev/null
-  run proofs "$(fill "$(conf test_run './mvnw -B -q test -Dtest={tests} -Dsurefire.failIfNoSpecifiedTests=false')" "$classes" "")" >&2 || :
-  res="${TMPDIR:-/tmp}/plumbline-$ID-proofres"
+  [ -s "$list" ] && { run proofs "$(fill "$(conf test_run './mvnw -B -q test -Dtest={tests} -Dsurefire.failIfNoSpecifiedTests=false')" "$classes" "")" >&2 || :; }
+  res="$(TMPD)/proofres.tsv"
   find . -path "$glob" -type f -print | while IFS= read -r x; do cat "$x"; done | awk -v mode=junit -f "$LINT" > "$res"
-
-  proven=0; keep=""
   while IFS="$(printf '\t')" read -r fid cls m; do
     st=$(awk -F'\t' -v c="$cls" -v m="$m" '($1 == c || index($1, c "$") == 1) && ($2 == m || index($2, m "(") == 1 || index($2, m "[") == 1) { s = (s == "fail" ? s : $3) } END { print s }' "$res")
     if [ "$st" = fail ]; then
-      proven=$((proven + 1)); keep="$keep $cls"
-      printf -- '- %s (%s review): `%s#%s` failed before the fix\n' "$fid" "$kind" "$cls" "$m" >> "$(D)/proofs.md"
-      say "proven: $fid ($cls#$m fails)" >&2
+      keep="$keep $cls"
+      printf -- '- `%s#%s` failed before the fix\n' "$cls" "$m" >> "$(D)/proofs.md"
+      FINDINGS="$FINDINGS
+$(jq -r --arg c "$cls#$m" '.findings[] | select(.proof == $c) | "- [" + .severity + "] " + .where + ": " + .problem + " Fix: " + .fix + " (proven by " + .proof + ", which must pass)"' "$rf")"
+      say "  proven: $cls#$m" >&2
     else
-      say "dropped: $fid (${st:-did not run}: the proof does not show a problem)" >&2
+      say "  dropped: $cls#$m (${st:-did not run}: shows no problem)" >&2
     fi
   done < "$list"
-
   for cls in $(cut -f2 "$list" | sort -u); do
     tf=$(test_file_of "$cls")
     case " $keep " in *" $cls "*) git add -- "$tf" ;; *) rm -f "$tf" ;; esac
   done
-  if [ "$proven" -gt 0 ]; then
-    git diff --cached --quiet || git commit -q -m "test($ID): proof tests for $kind review findings"
+  if [ -n "$keep" ]; then
+    git diff --cached --quiet || git commit -q -m "test($ID): proof tests for code review findings"
     st_set frozen "$(git rev-parse HEAD)"
-    say revise
-  else
-    say pass
   fi
-}
-
-cmd_review() { # review <kind>: lint, count the round, say what to do next
-  kind=$1
-  case "$kind" in plan|tests|code|security) : ;; *) die "review kind must be plan, tests, code or security" ;; esac
-  BASE=$(base_ref); on_branch
-  rf="$(D)/review-$kind.md"
-  [ -f "$rf" ] || die "missing $rf"
-  out=$(awk -v mode=review -v kind="$kind" -f "$LINT" "$rf") || { say "$out"; die "the review is not in the required format."; }
-  say "$out"
-  v=$(printf '%s\n' "$out" | sed -n 's/^verdict: \([a-z]*\).*/\1/p')
-  case "$kind" in code|security) if [ "$v" != ask ]; then v=$(check_proofs "$kind") || exit 1; fi ;; esac
-  st_set "reviewed_$kind" "$(git rev-parse HEAD)"
-  # keep every round's "Needs human" items; a later round overwrites the review file
-  awk -v mode=human -v kind="$kind" -f "$LINT" "$rf" | while IFS= read -r h; do
-    line="$kind reviewer: $h"
-    grep -qxF -- "$line" "$(D)/human.md" 2>/dev/null || printf '%s\n' "$line" >> "$(D)/human.md"
-  done
-  n=$(( $(st_get "rounds_$kind" | sed 's/^$/0/') + 1 )); st_set "rounds_$kind" "$n"
-  max=$(conf max_review_rounds 2)
-  case "$v" in
-    pass) say "next: proceed" ;;
-    ask)  say "next: decide (take each question's Default, record it with: task.sh decide $ID $kind, then revise)" ;;
-    revise)
-      if [ "$n" -gt "$max" ]; then
-        st_set "exhausted_$kind" yes
-        say "next: exhausted ($kind review failed $n times; the limit is $max revisions)"
-      else
-        say "next: revise (round $n of $max). The next $kind review checks only the fix: git diff $(st_get "reviewed_$kind")"
-      fi ;;
-  esac
-}
-
-cmd_decide() { # record the Default of every open question in decisions.md; the run never waits for a person
-  src=$1
-  case "$src" in plan) f="$(D)/plan.md" ;; plan-review) f="$(D)/review-plan.md" ;; tests|code|security) f="$(D)/review-$src.md" ;;
-    *) die "decide from plan, plan-review, tests, code or security" ;; esac
-  [ -f "$f" ] || die "missing $f"
-  out="$(D)/decisions.md"
-  [ -f "$out" ] || printf '# Decisions made without the task owner
-
-The run took the default for each of these instead of waiting. Check them in the pull request.
-
-' > "$out"
-  n=0
-  awk '/^## /{ s = substr($0, 4) } s == "Questions" && /^- Q-[0-9]+: / { print }' "$f" | while IFS= read -r q; do
-    printf '%s (from %s)\n' "$q" "$src" >> "$out"
-  done
-  n=$(awk '/^## /{ s = substr($0, 4) } s == "Questions" && /^- Q-[0-9]+: / { n++ } END { print n + 0 }' "$f")
-  say "recorded $n decision(s) in $out. Tell the agent to apply each Default as a decision and clear its Questions."
+  FINDINGS=$(printf '%s\n' "$FINDINGS" | sed '/^$/d')
 }
 
 cmd_red() { # check only: every planned test exists, compiles and fails (or passes) as planned
   BASE=$(base_ref); on_branch; need_task
   [ "$(st_get phase)" = plan ] || [ "$(st_get phase)" = tests ] || die "red runs in the tests phase; the task is in phase $(st_get phase)."
   out=$(cmd_lint plan) || { say "$out"; die "plan.md does not pass its format check."; }
-  case "$out" in *" 0 open questions"*) : ;; *) die "plan.md still has open questions. Record them with: task.sh decide $ID plan, and have the planner apply the defaults." ;; esac
-  v=$(awk -v mode=review -f "$LINT" "$(D)/review-plan.md" 2>/dev/null | sed -n 's/^verdict: \([a-z]*\).*/\1/p')
-  [ "$v" = pass ] || die "the plan review has not passed yet."
+  case "$out" in *" 0 open questions"*) : ;; *) die "plan.md still has open questions. Settle each with the safest reading, write it in the Approach, set Questions to '- none' and report it under decisions." ;; esac
 
   # write scope: tests, plus the new main files the plan lists (stubs that let tests compile)
   base=$(st_get base); bad=""
@@ -448,8 +494,7 @@ $miss"
 cmd_freeze() { # after the test review passes: check red again, commit, freeze
   BASE=$(base_ref); on_branch; need_task
   if [ "$(st_get phase)" = dispute ]; then refreeze; return; fi
-  v=$(awk -v mode=review -f "$LINT" "$(D)/review-tests.md" 2>/dev/null | sed -n 's/^verdict: \([a-z]*\).*/\1/p')
-  [ "$v" = pass ] || die "the test review has not passed yet."
+  [ "$(st_get verdict_tests)" = pass ] || die "the test review has not passed yet."
   ( cmd_red ) || exit 1
   for p in $(changed_since HEAD); do git add -- "$p"; done
   git commit -q -m "test($ID): failing tests for every acceptance criterion" || die "nothing to commit"
@@ -470,8 +515,7 @@ cmd_unfreeze() {
 # After an upheld dispute: commit only the fixed test files and freeze again.
 # Implementation work in progress stays uncommitted.
 refreeze() {
-  v=$(awk -v mode=review -f "$LINT" "$(D)/review-tests.md" 2>/dev/null | sed -n 's/^verdict: \([a-z]*\).*/\1/p')
-  [ "$v" = pass ] || die "the test review has not passed the fixed tests yet."
+  [ "$(st_get verdict_tests)" = pass ] || die "the test review has not passed the fixed tests yet."
   n=0
   for p in $(changed_since HEAD); do is_test_path "$p" && { git add -- "$p"; n=1; }; done
   [ "$n" = 1 ] || die "no test file changed since the dispute."
@@ -485,8 +529,7 @@ cmd_green() {
   BASE=$(base_ref); on_branch; need_task
   fz=$(st_get frozen)
   [ -n "$fz" ] || die "tests are not frozen yet. Run red first."
-  v=$(awk -v mode=review -f "$LINT" "$(D)/review-tests.md" 2>/dev/null | sed -n 's/^verdict: \([a-z]*\).*/\1/p')
-  [ "$v" = pass ] || die "the test review has not passed yet."
+  [ "$(st_get verdict_tests)" = pass ] || die "the test review has not passed yet."
 
   bad=""
   for p in $(changed_since "$fz"); do
@@ -599,18 +642,8 @@ cmd_risk() {
     *) [ "$ms" -lt "$min" ] && add "weak tests: mutation score $ms% is below $min% (surviving mutants are listed under Checks)" ;;
   esac
 
-  sql=$(destructive_sql | paste -sd' ' -)
-  [ -n "$sql" ] && add "migration may lose data or lock a large table: $sql"
-
-  mlint=$(conf migration_lint '')
-  if [ -n "$mlint" ]; then
-    new=$(git diff --name-only --diff-filter=A "$base" HEAD | while IFS= read -r p; do is_migration "$p" && case "$p" in *.sql) say "$p" ;; esac; done | paste -sd' ' -)
-    if [ -n "$new" ]; then
-      c=$(printf '%s\n' "$mlint" | awk -v f="$new" '{ gsub(/\{files\}/, f); print }')
-      if run migration-lint "$c"; then say "ok: migration lint"
-      else add "migration lint (squawk) found problems in $new: $(grep -E 'warning|error' "$RUN_FAILED_LOG" | head -5 | tr '\n' ' ')"; fi
-    fi
-  fi
+  mig=$(risky_migrations | paste -sd' ' -)
+  [ -n "$mig" ] && add "migration needs a look (data loss, locks or checksums): $mig"
 
   spec=$(conf api_spec ''); dcmd=$(conf api_diff '')
   if [ -n "$spec" ] && [ -n "$dcmd" ] && git cat-file -e "$base:$spec" 2>/dev/null && ! git diff --quiet "$base" HEAD -- "$spec"; then
@@ -626,12 +659,12 @@ cmd_risk() {
     add "the issue had no acceptance criteria; the run drafted them: check them in \`$(D)/task.md\`"
 
   if [ -f "$(D)/decisions.md" ]; then
-    grep '^- Q-' "$(D)/decisions.md" | sed 's/^- //' > "${TMPDIR:-/tmp}/plumbline-$ID-d"
+    grep '^- ' "$(D)/decisions.md" | sed 's/^- //' > "${TMPDIR:-/tmp}/plumbline-$ID-d"
     while IFS= read -r q; do add "decided without the task owner: $q"; done < "${TMPDIR:-/tmp}/plumbline-$ID-d"
   fi
 
-  for k in plan tests code security; do
-    [ "$(st_get "exhausted_$k")" = yes ] && add "the $k review still had blocker or major findings after the last allowed revision"
+  for k in tests code; do
+    [ "$(st_get "exhausted_$k")" = yes ] && add "the $k review still had proven blocker or major findings after the last allowed revision"
   done
   if [ -f "$(D)/human.md" ]; then
     while IFS= read -r h; do add "$h"; done < "$(D)/human.md"
@@ -667,15 +700,12 @@ cmd_finish() {
   cur=$(git rev-parse --abbrev-ref HEAD)
 
   draft=""
-  for k in code security; do
-    v=$(awk -v mode=review -f "$LINT" "$(D)/review-$k.md" 2>/dev/null | sed -n 's/^verdict: \([a-z]*\).*/\1/p')
-    [ "$v" = pass ] || draft=yes
-  done
+  [ "$(st_get verdict_code)" = pass ] || draft=yes
 
   body=$(mktemp)
   {
-    say "Built by \`/plumbline:task $ID\`. Plan, tests and code were each written by one agent and checked by another."
-    [ -n "$draft" ] && { say; say "> **Draft:** the code or security review did not pass within the allowed rounds. See the review files."; }
+    say "Built by \`/plumbline:task $ID\`. One agent wrote plan, tests and code; separate agents reviewed the tests before they were frozen and the code after it passed the build."
+    [ -n "$draft" ] && { say; say "> **Draft:** the code review still had proven findings after the allowed rounds. See \`review-code.json\`."; }
     say
     cat "$(D)/risk.md"
     say
@@ -693,11 +723,10 @@ cmd_finish() {
       cat "$(D)/proofs.md"
     fi
     say
-    minors=$(for k in plan tests code security; do f="$(D)/review-$k.md"; [ -f "$f" ] && awk -v mode=minor -f "$LINT" "$f"; done)
-    if [ -n "$minors" ]; then
-      say "### Minor review notes (not fixed)"
+    if [ -s "$(D)/notes.md" ]; then
+      say "### Review notes (not proven, not fixed, no follow-up needed)"
       say
-      printf '%s\n' "$minors" | sed 's/^/- /'
+      sort -u "$(D)/notes.md" | head -20
       say
     fi
     say "Task, plan and reviews: \`$(D)/\`"
@@ -728,22 +757,195 @@ cmd_abort() { # the run cannot produce a correct change: open a draft PR that na
   if ! has_remote; then say "local mode: branch $cur holds the blocked run."; return 0; fi
   git push -q -u origin "$cur" || die "push failed"
   body=$(mktemp)
-  { cat "$(D)/risk.md"; say; for k in plan tests code security; do f="$(D)/review-$k.md"; [ -f "$f" ] && { say "### Last $k review"; say; sed '1,/^---$/d' "$f" | sed '1,/^---$/d'; say; }; done; } > "$body"
+  { cat "$(D)/risk.md"; say; for k in tests code; do f="$(D)/review-$k.json"; [ -f "$f" ] && { say "### Last $k review"; say; jq -r '.findings[]? | "- [" + .severity + "] " + .where + ": " + .problem' "$f"; say; }; done; } > "$body"
   pr_open "${BASE#origin/}" "$cur" "$title" "$body" draft "plumbline: blocked" || say "(open it as a draft)"
   rm -f "$body"
+}
+
+# ------------------------------------------------------------------- run
+
+retries() { conf writer_retries 3; }
+
+# try_fix <label> <check-command> <guard>: run a check; on failure hand its
+# output to the writer to fix, up to writer_retries times.
+try_fix() {
+  label=$1; check=$2; guard=$3; n=0
+  while :; do
+    if out=$( ($check) 2>&1 ); then say "  $label: ok"; return 0; fi
+    n=$((n + 1))
+    if [ "$n" -gt "$(retries)" ]; then FAIL_OUT=$out; return 1; fi
+    say "  $label failed, writer fixes it (try $n)"
+    writer "$guard" "Task $ID. Step: fix. The $label check failed:
+$(printf '%s\n' "$out" | tail -n 60)" || { FAIL_OUT="the writer step failed"; return 1; }
+    [ "$WSTATUS" = blocked ] && { FAIL_OUT="blocked: $WTEXT"; return 1; }
+    [ "$WSTATUS" = dispute ] && { DISPUTE=$WTEXT; return 2; }
+  done
+}
+
+blocked() { # stop the run with a draft PR that names why
+  say "blocked: $1"
+  st_set result blocked
+  cmd_abort "$1"
+  metrics
+  exit 1
+}
+
+tests_reviewed_and_frozen() {
+  r=0; max=$(conf max_review_rounds 2)
+  while :; do
+    review tests "Task $ID. Review the tests listed in docs/tasks/$ID/plan.md against docs/tasks/$ID/task.md." || blocked "the test reviewer returned no result"
+    [ "$VERDICT" = pass ] && break
+    r=$((r + 1))
+    if [ "$r" -gt "$max" ]; then st_set exhausted_tests yes; blocked "the test review still fails after $max revisions:
+$FINDINGS"; fi
+    writer tests "Task $ID. Step: fix. The test reviewer found:
+$FINDINGS" || blocked "the writer step failed"
+    try_fix red cmd_red tests || blocked "the tests do not fail as planned: $(printf '%s' "$FAIL_OUT" | tail -n 20)"
+  done
+  ( cmd_freeze ) || blocked "freezing the tests failed"
+}
+
+judge_dispute() { # judge_dispute <text>: 0 if upheld and the test was fixed and frozen again
+  review tests "Task $ID. Judge this dispute from the writer about a frozen test, against docs/tasks/$ID/task.md:
+$1" || return 1
+  upheld=$(jq -r '.upheld // false' "$(D)/review-tests.json")
+  st_set verdict_tests pass
+  if [ "$upheld" != true ]; then
+    DISPUTE_ANSWER="Your dispute was rejected by the test reviewer: the frozen test stands. Make it pass with correct code."
+    return 0
+  fi
+  ( cmd_unfreeze ) || blocked "a second test dispute: a person must decide. Dispute: $1"
+  writer tests "Task $ID. Step: fix. Your dispute was upheld. Fix the test as the reviewer says:
+$(jq -r '.findings[]? | "- " + .where + ": " + .problem + " Fix: " + .fix' "$(D)/review-tests.json")" || blocked "the writer step failed"
+  tests_reviewed_and_frozen
+  DISPUTE_ANSWER="Your dispute was upheld and the test fixed. Continue: make the frozen tests pass."
+}
+
+code_green() { # writer codes until green, handling one dispute
+  while :; do
+    try_fix green cmd_green code; rc=$?
+    [ $rc -eq 0 ] && return 0
+    if [ $rc -eq 2 ]; then
+      judge_dispute "$DISPUTE" || blocked "the dispute could not be judged"
+      writer code "Task $ID. Step: code. $DISPUTE_ANSWER" || blocked "the writer step failed"
+      continue
+    fi
+    blocked "the build does not pass: $(printf '%s' "$FAIL_OUT" | tail -n 20)"
+  done
+}
+
+metrics() {
+  start=$(st_get started); now=$(date +%s)
+  mins=$(( (now - ${start:-$now}) / 60 ))
+  cost=$(awk -v a="$(st_get cost_writer)" -v b="$(st_get cost_reviews)" 'BEGIN { printf "%.2f", a + b }')
+  {
+    printf 'task\tdate\tminutes\tcost_usd\twriter_steps\ttest_rounds\tcode_rounds\tdisputes\trisk\tresult\n'
+    printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' "$ID" "$(date +%Y-%m-%d)" "$mins" "$cost" \
+      "$(st_get writer_steps)" "$(st_get rounds_tests)" "$(st_get rounds_code)" "$(st_get disputes | sed 's/^$/0/')" \
+      "$(st_get risk)" "$(st_get result)"
+  } > "$(D)/metrics.tsv"
+  git add -- "$(D)/metrics.tsv" "$(STATE)" 2>/dev/null
+  git diff --cached --quiet || git commit -q -m "task($ID): metrics"
+  has_remote && git push -q origin "$(git rev-parse --abbrev-ref HEAD)" 2>/dev/null || :
+  say "metrics: $mins min, \$$cost"
+}
+
+cmd_run() {
+  command -v jq >/dev/null 2>&1 || die "jq is needed for run (https://jqlang.org)"
+  refresh; BASE=$(base_ref)
+  command -v "$(conf claude claude)" >/dev/null 2>&1 || die "the claude CLI is needed for run"
+  cmd_begin
+  [ -n "$(st_get started)" ] || st_set started "$(date +%s)"
+  phase=$(st_get phase)
+
+  if [ "$phase" = plan ] || [ "$phase" = tests ]; then
+    say "== plan and failing tests"
+    writer tests "Task $ID. Step: plan and tests. Read docs/tasks/$ID/task.md." || blocked "the writer step failed"
+    [ "$WSTATUS" = blocked ] && blocked "$WTEXT"
+    try_fix "plan format" "cmd_lint plan" tests || blocked "plan.md is not valid: $FAIL_OUT"
+    try_fix red cmd_red tests || blocked "the tests do not fail as planned: $(printf '%s' "$FAIL_OUT" | tail -n 20)"
+    say "== test review"
+    tests_reviewed_and_frozen
+    phase=code
+  fi
+
+  if [ "$phase" = code ] || [ "$phase" = dispute ]; then
+    say "== code"
+    writer code "Task $ID. Step: code. The tests are frozen." || blocked "the writer step failed"
+    [ "$WSTATUS" = blocked ] && blocked "$WTEXT"
+    if [ "$WSTATUS" = dispute ]; then
+      judge_dispute "$WTEXT" || blocked "the dispute could not be judged"
+      writer code "Task $ID. Step: code. $DISPUTE_ANSWER" || blocked "the writer step failed"
+    fi
+    code_green
+    phase=review
+  fi
+
+  if [ "$phase" = review ]; then
+    say "== code review"
+    r=0; max=$(conf max_review_rounds 2); since=$(st_get base)
+    while :; do
+      if [ "$r" -eq 0 ]; then scope="Review the change: git diff $since...HEAD -- . ':!docs/tasks'"
+      else scope="Second review: check only the fix, git diff $since..HEAD -- . ':!docs/tasks', and whether the proven findings are fixed."; fi
+      head=$(git rev-parse HEAD)
+      review code "Task $ID. $scope" || blocked "the code reviewer returned no result"
+      [ "$VERDICT" = pass ] && break
+      r=$((r + 1))
+      [ "$r" -gt "$max" ] && { st_set exhausted_code yes; break; }
+      since=$head
+      writer code "Task $ID. Step: fix. Proven review findings (their proof tests are frozen and must pass):
+$FINDINGS" || blocked "the writer step failed"
+      code_green
+    done
+  fi
+
+  if [ "$(conf security_review no)" = yes ] && [ -z "$(st_get security_review)" ]; then
+    say "== built-in /security-review (notes only)"
+    f="$(TMPD)/security-review.json"
+    "$(conf claude claude)" $(conf claude_permissions '--permission-mode acceptEdits --permission-prompts none') \
+      -p "/security-review" --output-format json --allowedTools "Read,Glob,Grep,Bash(git diff *),Bash(git log *),Bash(git show *)" > "$f" 2>/dev/null < /dev/null || :
+    sr=$(jq -r '.result // empty' "$f" 2>/dev/null)
+    add_cost cost_reviews "$(jq -r '.total_cost_usd // 0' "$f" 2>/dev/null)"
+    if [ -n "$sr" ]; then
+      printf '%s\n' "$sr" > "$(D)/security-review.md"
+      printf -- '- Claude Code /security-review: see `%s` (not proven by a test)\n' "$(D)/security-review.md" >> "$(D)/notes.md"
+    fi
+    st_set security_review done
+  fi
+
+  say "== risk and pull request"
+  cmd_risk >/dev/null
+  if [ "$(st_get verdict_code)" = pass ]; then st_set result ready; else st_set result draft; fi
+  cmd_finish
+  metrics
+}
+
+# stats: every run on the default branch and on open task branches
+cmd_stats() {
+  refresh; BASE=$(base_ref); pre=$(branch_prefix)
+  printf 'task\tdate\tminutes\tcost_usd\twriter_steps\ttest_rounds\tcode_rounds\tdisputes\trisk\tresult\tchanged_after_pr\n'
+  for ref in "$BASE" $(git for-each-ref --format='%(refname:short)' "refs/remotes/origin/${pre}task-*" "refs/heads/${pre}task-*" 2>/dev/null); do
+    git ls-tree -r --name-only "$ref" -- "$TASKS" 2>/dev/null | grep '/metrics.tsv$' | while IFS= read -r f; do
+      id=$(basename "$(dirname "$f")")
+      br="origin/${pre}task-$id"
+      changed="?"
+      if git rev-parse -q --verify "$br" >/dev/null; then
+        mc=$(git log -1 --format=%H --grep "task($id): metrics" "$br" 2>/dev/null)
+        [ -n "$mc" ] && changed=$(git rev-list --count "$mc..$br")
+      fi
+      git show "$ref:$f" | sed -n 2p | awk -v c="$changed" '{ print $0 "\t" c }'
+    done
+  done | sort -u
 }
 
 cmd_status() {
   need_task
   say "task $ID"
   say "  phase:    $(st_get phase)"
-  for k in plan tests code security; do
-    f="$(D)/review-$k.md"
-    if [ -f "$f" ]; then
-      v=$(awk -v mode=review -f "$LINT" "$f" 2>/dev/null | sed -n 's/^verdict: //p')
-      say "  review $k: ${v:-invalid format} (round $(st_get "rounds_$k"))"
-    fi
+  for k in tests code; do
+    [ -n "$(st_get "verdict_$k")" ] && say "  review $k: $(st_get "verdict_$k") (round $(st_get "rounds_$k"))"
   done
+  [ -n "$(st_get cost_writer)" ] && say "  cost:     writer \$$(st_get cost_writer), reviews \$$(st_get cost_reviews)"
   [ -n "$(st_get frozen)" ] && say "  tests frozen at $(st_get frozen)"
   [ -n "$(st_get mutation)" ] && say "  mutation: $(st_get mutation)"
   [ -n "$(st_get risk)" ] && say "  risk:     $(st_get risk)"
@@ -791,15 +993,15 @@ case "$cmd" in
   policy) root; refresh; BASE=$(base_ref); [ -n "$ID" ] || die "usage: task.sh policy <key>"; conf "$ID" ;;
   setup-begin)  root; cmd_setup_begin ;;
   setup-finish) root; cmd_setup_finish ;;
-  begin|lint|review|decide|red|freeze|unfreeze|green|risk|finish|abort|status)
+  stats) root; cmd_stats ;;
+  run|begin|lint|red|freeze|unfreeze|green|risk|finish|abort|status)
     [ -n "$ID" ] || die "usage: task.sh $cmd <task-id>"
     case "$ID" in *[!A-Za-z0-9._-]*) die "task id may only use letters, digits, '.', '_' and '-': $ID" ;; esac
     root
     case "$cmd" in
+      run)      cmd_run ;;
       begin)    cmd_begin ;;
       lint)     cmd_lint "${3:-}" ;;
-      review)   cmd_review "${3:-}" ;;
-      decide)   cmd_decide "${3:-}" ;;
       red)      cmd_red ;;
       freeze)   cmd_freeze ;;
       unfreeze) cmd_unfreeze ;;
@@ -809,5 +1011,5 @@ case "$cmd" in
       abort)    cmd_abort "${3:-}" ;;
       status)   cmd_status ;;
     esac ;;
-  *) die "usage: task.sh <check|init|policy|setup-begin|setup-finish|begin|lint|review|decide|red|freeze|unfreeze|green|risk|finish|abort|status> [task-id] [arg]" ;;
+  *) die "usage: task.sh <run|stats|check|init|policy|setup-begin|setup-finish|begin|lint|red|freeze|unfreeze|green|risk|finish|abort|status> [task-id] [arg]" ;;
 esac

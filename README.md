@@ -7,7 +7,7 @@ A Claude Code plugin with two tracks:
   the loop until the PR.
 - **Requirements track** (`/plumbline:req-*`): takes a new piece of software
   from raw requirements to reviewed deliverables, one human-approved step at a
-  time.
+  time. Frozen: kept working, not extended. Use the task track.
 
 ## Task track
 
@@ -17,12 +17,17 @@ can with checks that fail the build, and points a senior at what it cannot.
 
 ```
 task.md (your acceptance criteria)
-  -> plan            -> plan review        (separate agent, max 2 revisions)
-  -> failing tests   -> test review        (separate agent) -> tests frozen
-  -> code            -> build, ArchUnit, mutation score, migration checks
-  -> code review + security review          (separate agents, max 2 revisions)
-  -> risk score      -> pull request
+  writer:   plan + failing tests     -> test reviewer (fresh)    -> tests frozen
+  writer:   code                     -> build, ArchUnit, SpotBugs, mutation score
+  reviewer: code + security (fresh)  -> findings count only with a failing proof test
+  script:   risk score               -> pull request             -> metrics
 ```
+
+One writer session does every edit, so plan, tests and code come from one
+context. Reviewers start fresh and only read. `task.sh run` drives the steps
+with `claude -p` and JSON-schema output, so no prompt has to remember the
+order of steps or a file format. A task run takes from minutes to an hour; it
+can be resumed with the same command.
 
 | Command | What it does |
 |---|---|
@@ -42,23 +47,30 @@ What the script enforces, not the model:
 - **Every acceptance criterion has a test**, named `acN_...`, that fails
   before the code exists and passes after. A test that passes too early is
   rejected: it tests nothing new.
-- **Tests are frozen** once reviewed. The implementer cannot weaken them. A
-  test it believes is wrong goes to the test reviewer as a dispute, once.
+- **Tests are frozen** once reviewed. A hook blocks the writer from editing
+  them (or the standards, task and plan) while it codes, and the script checks
+  again afterwards. A test the writer believes is wrong goes to the test
+  reviewer as a dispute, once.
 - **Full build** with every existing test, ArchUnit rules and SpotBugs with
   FindSecBugs (existing findings baselined, so only new code is held to it).
-- **Review findings need proof.** A code or security reviewer's blocker or
-  major finding only counts with a new `*ProofTest`: a `@SpringBootTest`
+- **Review findings need proof.** A code reviewer's blocker or major finding
+  (security included) only counts with a new `*ProofTest`: a `@SpringBootTest`
   through the real API, on Testcontainers, no mocks. The script runs it: if it
   passes, the finding is dropped; if it fails, the test is frozen and the fix
-  must make it pass. One full review, then one that checks only the fix. No
-  follow-up tasks are created; only security, data-loss and breaking-change
-  concerns a test cannot settle go to a senior.
+  must make it pass. Without a proof, the finding becomes a note on the PR.
+  One full review, then one that checks only the fix. No follow-up tasks are
+  created; only security, data-loss and breaking-change concerns a test cannot
+  settle go to a senior.
 - **Mutation score** (pitest) on the changed classes; surviving mutants are
   listed on the PR.
-- **Migrations**: applied Flyway migrations are never edited, new versions
-  come last, destructive SQL is flagged, and new Postgres migrations go
-  through Squawk.
+- **Migrations**: `LiquibaseRollbackTest` (added by task-init) applies, rolls
+  back and reapplies every changeset on a real Postgres in the build. Drops,
+  renames, type changes and NOT NULL without a default are flagged, in SQL and
+  Liquibase YAML/XML alike, and so are edits to existing changelogs. Applied
+  Flyway migrations are never edited.
 - **API contract**: breaking OpenAPI changes are flagged (openapi-diff).
+- **Optional**: `security_review = yes` in the policy also runs Claude Code's
+  built-in `/security-review`; its output goes on the PR as a note.
 - **Policy from the default branch**: a run cannot loosen its own rules.
 
 It never stops to ask. An unclear point gets the safest default, and the PR
@@ -71,7 +83,15 @@ with your reviewers.
 
 Setup: `/plumbline:task-init`, review and merge its PR, then copy
 `docs/tasks/TEMPLATE.md` to `docs/tasks/<ID>/task.md`, write the acceptance
-criteria and run `/plumbline:task <ID>`. Integration tests need Docker.
+criteria and run `/plumbline:task <ID>` (or `task.sh run <ID>` in a
+terminal). Needs `jq`, Claude Code 2.1.259 or later, and Docker for
+integration tests. On subscription plans, `claude -p` usage draws from the
+Agent SDK credit.
+
+**Is it paying off?** Every run writes `docs/tasks/<ID>/metrics.tsv`: minutes,
+cost, writer steps, review rounds, disputes, risk, and whether it ended ready,
+draft or blocked. `task.sh stats` lists all runs and how many commits people
+added to each PR branch after the run. Judge it on that, after 5 real tasks.
 
 ## Requirements track
 
@@ -174,8 +194,10 @@ To change the defaults for every new project, fork this repo, edit
 plugins/plumbline/
   skills/      one per command
   agents/      requirements: analyst, critic, feasibility checker, fresh eyes, clarifier, acceptance writer
-               tasks: planner, plan reviewer, test writer, test reviewer, implementer, code reviewer, security reviewer
+               tasks: task intake (Jira), standards surveyor
+  prompts/     task run: writer, test reviewer, code reviewer (used by task.sh run)
+  schemas/     JSON schemas for the writer's and reviewers' answers
   hooks/       gate hook
-  scripts/     plumbline.sh and lint.awk (requirements), task.sh and task-lint.awk (tasks)
+  scripts/     plumbline.sh and lint.awk (requirements), task.sh, task-lint.awk and guard-hook.sh (tasks), lib.sh (shared)
   templates/   default standards, task policy, Spring Boot setup files, PR review checklists
 ```

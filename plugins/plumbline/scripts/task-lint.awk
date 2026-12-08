@@ -6,11 +6,6 @@
 #   plan        check plan.md (needs PL_ACS: the task's AC ids)
 #   rows        print the plan's test rows: AC <tab> class <tab> method <tab> kind <tab> expect
 #   files       print the plan's file list: path <tab> action
-#   review      check a review file; prints "verdict: <v>" on success
-#   human       print the review's "Needs human" items, one per line
-#   minor       print the review's minor findings, one per line
-#   proofs      print the review's proven findings: F-n <tab> class <tab> method
-#               (with -v kind=code|security, blocker and major findings need a proof test)
 #   junit       parse JUnit XML reports: class <tab> name <tab> pass|fail|skip
 #   pit         parse a PIT mutations.xml: "total N", "detected N", then survivors
 #
@@ -143,44 +138,6 @@ mode == "plan" || mode == "rows" || mode == "files" {
   next
 }
 
-mode == "review" || mode == "human" || mode == "minor" || mode == "proofs" {
-  if (section == "Findings" && line ~ /^- /) {
-    f = trim(substr(line, 3))
-    if (f == "none") next
-    n = split(f, p, "·")
-    if (n < 5 || cell(p[1]) !~ /^F-[0-9]+$/) { if (mode == "review") err("line " lineno ": finding must be 'F-n · blocker|major|minor · where · problem · fix'"); next }
-    sev = cell(p[2])
-    if (sev != "blocker" && sev != "major" && sev != "minor") { if (mode == "review") err("line " lineno ": severity must be blocker, major or minor, not '" sev "'"); next }
-    if (sev == "minor") { nminor++; if (mode == "minor") print cell(p[3]) ": " cell(p[4]); next }
-    nhard++
-    if (kind == "code" || kind == "security") {
-      pr = (n >= 6) ? cell(p[6]) : ""
-      if (pr !~ /^proof: [a-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*\.[A-Z][A-Za-z0-9_]*ProofTest#[A-Za-z_][A-Za-z0-9_]*$/) {
-        if (mode == "review") err("line " lineno ": " cell(p[1]) " is " sev " but has no proof. Add '· proof: com.acme.SomethingProofTest#method' (a failing test through the real API), make it minor, or drop it")
-        next
-      }
-      sub(/^proof: /, "", pr); i = index(pr, "#")
-      if (mode == "proofs") print cell(p[1]) "\t" substr(pr, 1, i - 1) "\t" substr(pr, i + 1)
-    }
-    next
-  }
-  if (section == "Questions" && line ~ /^- /) {
-    q = trim(substr(line, 3)); if (q == "none") next
-    if (q !~ /^Q-[0-9]+: .+ · Default: .+/) { if (mode == "review") err("line " lineno ": question must be 'Q-n: <closed question> · Default: <what happens without an answer>'"); next }
-    nq++; next
-  }
-  if (section == "Needs human" && line ~ /^- /) {
-    h = trim(substr(line, 3)); if (h == "none") next
-    if ((kind == "code" || kind == "security") && h !~ /^(security|data loss|breaking change): /) {
-      if (mode == "review") err("line " lineno ": 'Needs human' only takes 'security: ', 'data loss: ' or 'breaking change: ' items. Prove anything else with a test or drop it")
-      next
-    }
-    nh++; if (mode == "human") print h
-    next
-  }
-  next
-}
-
 END {
   if (mode == "junit") exit 0
   if (mode == "pit") {
@@ -189,7 +146,7 @@ END {
     exit 0
   }
   if (mode == "acs") { for (i = 1; i <= nacs; i++) print acs[i]; exit 0 }
-  if (mode == "rows" || mode == "files" || mode == "human" || mode == "minor" || mode == "proofs") exit 0
+  if (mode == "rows" || mode == "files") exit 0
 
   if (mode == "task") {
     if (title == "") err("the first line must be '# <task id>: <title>'")
@@ -213,16 +170,6 @@ END {
     if (!bad) print "summary: " nfiles " files, " nrows " tests, " (nq + 0) " open questions"
   }
 
-  if (mode == "review") {
-    v = front["verdict"]
-    if (v != "pass" && v != "revise" && v != "ask") err("front matter needs 'verdict: pass', 'verdict: revise' or 'verdict: ask'")
-    if (!seen["Findings"]) err("missing section '## Findings'")
-    if (!seen["Questions"]) err("missing section '## Questions'")
-    if (!seen["Needs human"]) err("missing section '## Needs human'")
-    if (v == "pass" && nhard > 0) err("verdict is pass but there are blocker or major findings")
-    if (v == "revise" && nhard == 0) err("verdict is revise but there is no blocker or major finding")
-    if (v == "ask" && nq == 0) err("verdict is ask but no question is listed")
-    if (!bad) print "verdict: " v " (" (nhard + 0) " blocker/major, " (nminor + 0) " minor, " (nq + 0) " questions, " (nh + 0) " for a human)"
-  }
+
   exit bad
 }

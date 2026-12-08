@@ -1,0 +1,19 @@
+{
+  "type": "object",
+  "required": ["status", "summary"],
+  "properties": {
+    "status": { "enum": ["done", "dispute", "blocked"] },
+    "summary": { "type": "string", "description": "What you did, in a few lines." },
+    "decisions": {
+      "type": "array",
+      "description": "Points the task left open that you settled yourself, with the choice you made.",
+      "items": {
+        "type": "object",
+        "required": ["question", "decision"],
+        "properties": { "question": { "type": "string" }, "decision": { "type": "string" } }
+      }
+    },
+    "dispute": { "type": "string", "description": "Only with status dispute: which frozen test contradicts which acceptance criterion, and why." },
+    "blocked_reason": { "type": "string", "description": "Only with status blocked: why no correct change is possible." }
+  }
+}

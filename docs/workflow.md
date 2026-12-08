@@ -30,10 +30,11 @@ Rules that hold for every stage:
 5. **Component design.** One short document per component, reviewed separately.
 6. **UX and UI.** User flows, screens and wireframes, then a clickable prototype approved before any code.
 7. **Tasks.** One slice per feature: a backend task and a frontend task sharing the same API contract and acceptance criteria. Each task lists what it depends on and which files it owns.
-8. **Build loop, per task.** Built as `/plumbline:task`: plan and plan
-   review, failing tests per acceptance criterion and test review, frozen
-   tests, code, build with ArchUnit, mutation score and migration checks, code
-   and security review, risk score, PR. No person in the loop: open questions
+8. **Build loop, per task.** Built as `/plumbline:task`: one writer plans,
+   writes failing tests per acceptance criterion and the code; a fresh test
+   reviewer checks the tests before they are frozen; build with ArchUnit,
+   SpotBugs, mutation score and migration checks; a fresh code reviewer whose
+   findings count only with a failing proof test; risk score, PR, metrics. No person in the loop: open questions
    take their safest default and are listed on the PR; the risk score labels
    the PR for a senior when a policy rule fires. It also runs on its own, on
    any existing Spring Boot service, without stages 1 to 7.

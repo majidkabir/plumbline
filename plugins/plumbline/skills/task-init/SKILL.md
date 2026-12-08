@@ -1,6 +1,6 @@
 ---
 name: task-init
-description: Set up a Spring Boot repository for /plumbline:task - the task policy, ArchUnit rules, mutation testing, Testcontainers and an API contract test - and open it as a pull request. Run once per repository.
+description: Set up a Spring Boot repository for /plumbline:task - the task policy, ArchUnit rules, SpotBugs, mutation testing, Testcontainers, a migration rollback test and an API contract test - and open it as a pull request. Run once per repository.
 disable-model-invocation: true
 allowed-tools: Bash(${CLAUDE_PLUGIN_ROOT}/scripts/task.sh *)
 ---
@@ -20,8 +20,7 @@ the user, if any: $ARGUMENTS
 4. Policy. In `docs/standards/task-policy.conf`:
    - For Gradle, switch to the commented Gradle commands.
    - If there is no `mvnw`/`gradlew`, use `mvn`/`gradle`.
-   - Set `migrations` to where migrations really are. If the database is not
-     Postgres, empty `migration_lint` (Squawk only reads Postgres SQL).
+   - Set `migrations` to where migrations really are.
    - Without springdoc and without a committed OpenAPI file, leave `api_spec`
      empty. With a committed contract file, point `api_spec` at it.
    Leave the human_path list as it is unless a path clearly does not exist in
@@ -29,7 +28,11 @@ the user, if any: $ARGUMENTS
    Then merge the keys from `${CLAUDE_PLUGIN_ROOT}/templates/settings-snippet.json`
    into `.claude/settings.json` (create it if needed, keep existing keys), so
    the whole team gets the plugin when they open the repository.
-5. Build file. Add what `maven-setup.xml` (or `gradle-setup.gradle`) shows:
+5. Build file. For each plugin and library below, look up the newest stable
+   release (Maven Central `maven-metadata.xml`, the Gradle Plugin Portal); if
+   you cannot reach them, use the template's version. Never use a snapshot or
+   release candidate unless the template says it is needed. Add what
+   `maven-setup.xml` (or `gradle-setup.gradle`) shows:
    ArchUnit, SpotBugs with FindSecBugs, and pitest with the JUnit 5 plugin.
    Run SpotBugs once; put every existing finding in `spotbugs-baseline.xml`
    (one `<Match>` per class and bug pattern) so only new code is held to it. If the project already has a
@@ -43,13 +46,21 @@ the user, if any: $ARGUMENTS
    - `TestcontainersConfiguration.java` unless the project already has an
      equivalent. Keep only the containers it uses; match the production
      database version; use the import that fits its Testcontainers version.
+   - With Liquibase: `LiquibaseRollbackTest.java`, with `CHANGELOG_PATH` set
+     to the master changelog on the classpath (from `spring.liquibase.change-log`,
+     default `db/changelog/db.changelog-master.yaml`). If existing changesets
+     have no rollback and the test fails, add `@Disabled("add rollbacks for:
+     <changeset ids>")` so the build passes, and list them in your report.
    - With springdoc: `OpenApiContractTest.java`, then run it once with
      `-DupdateApiContract=true` to create `src/main/resources/api/openapi.json`.
 7. Run the policy's `build` command. It must pass. If an architecture rule
    fails on existing code, remove that rule and mention it in your report; do
    not change production code in this PR. If Docker is missing, say that
    integration tests need it.
-8. Run `"${CLAUDE_PLUGIN_ROOT}"/scripts/task.sh setup-finish`.
+8. If the repository has no Dependabot or Renovate config, add
+   `.github/dependabot.yml` (GitHub) or say in your report that versions need
+   a bot to stay current (Azure DevOps).
+9. Run `"${CLAUDE_PLUGIN_ROOT}"/scripts/task.sh setup-finish`.
 
 Then tell the user, in a few lines:
 - the pull request link

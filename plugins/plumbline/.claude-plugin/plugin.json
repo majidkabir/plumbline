@@ -1,8 +1,8 @@
 {
   "name": "plumbline",
   "displayName": "Plumbline",
-  "version": "0.2.0",
-  "description": "Gated workflows for Claude Code. /plumbline:task takes one task with acceptance criteria to a pull request with no person in the loop: separate agents plan, test, implement and review, and a script enforces failing-first tests, frozen tests, the build, mutation score and migration rules, then labels the PR by risk. The requirements track takes raw requirements to an approved baseline.",
+  "version": "0.3.0",
+  "description": "Gated workflows for Claude Code. /plumbline:task takes one task with acceptance criteria to a pull request with no person in the loop: one writer plans, tests and codes; fresh reviewers check the tests and the code; a script drives every step headless and enforces failing-first tests, frozen tests, the build, mutation score, proof for review findings and migration rules, then labels the PR by risk and records metrics. The requirements track (frozen) takes raw requirements to an approved baseline.",
   "author": {
     "name": "Majid Ghafouri"
   },
