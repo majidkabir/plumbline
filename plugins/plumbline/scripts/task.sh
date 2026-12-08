@@ -766,8 +766,9 @@ cmd_risk() {
     rk_pat=$(printf '%s\n' "$rk_rule" | awk '{ i = index($0, "|"); p = i ? substr($0, 1, i - 1) : $0; gsub(/^[ \t]+|[ \t]+$/, "", p); print p }')
     rk_why=$(printf '%s\n' "$rk_rule" | awk '{ i = index($0, "|"); w = i ? substr($0, i + 1) : ""; gsub(/^[ \t]+|[ \t]+$/, "", w); print w }')
     [ -n "$rk_why" ] || rk_why="matches $rk_pat"
-    # shellcheck disable=SC2254 # the policy value is a pattern
-    rk_hit=$(printf '%s\n' "$rk_changed" | while IFS= read -r rk_p; do [ -n "$rk_p" ] || continue; case "$rk_p" in $rk_pat) say "\`$rk_p\`" ;; esac; done | paste -sd' ' -)
+    # shellcheck disable=SC2254 # the policy value is a pattern. "(pattern)": bash 3.2 (macOS sh)
+    # cannot parse a case with a bare ")" inside $( ).
+    rk_hit=$(printf '%s\n' "$rk_changed" | while IFS= read -r rk_p; do [ -n "$rk_p" ] || continue; case "$rk_p" in ($rk_pat) say "\`$rk_p\`" ;; esac; done | paste -sd' ' -)
     [ -n "$rk_hit" ] && say "$rk_why: $rk_hit"
   done > "$(PRIV)/paths"
   while IFS= read -r rk_r; do add "$rk_r"; done < "$(PRIV)/paths"
