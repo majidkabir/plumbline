@@ -98,7 +98,10 @@ awk 'BEGIN { for (i = 0; i < 300; i++) print "a line of about forty characters .
 : > "$AZ_LOG"; PATH="$TMP/bin:$PATH" pr_open main feature/y t "$TMP/long.md" >/dev/null
 len=$(wc -c < "$AZ_DESC" | tr -d ' ')
 check "az: long description cut below 4000 characters" "[ $len -lt 4000 ] && grep -q 'Description shortened' '$AZ_DESC'" "length $len"
-out=$(PATH=/usr/bin:/bin; command -v az >/dev/null || pr_open main feature/z t "$TMP/body.md"); rc=$?
+# a PATH with only the basic tools, so a real az on the machine is hidden
+mkdir -p "$TMP/basic"
+for t in git awk sed cat mktemp wc tr head rm sh; do ln -sf "$(command -v $t)" "$TMP/basic/$t"; done
+out=$(PATH="$TMP/basic"; pr_open main feature/z t "$TMP/body.md"); rc=$?
 check "no az: by-hand message, no failure of the caller" "printf '%s' \"\$out\" | grep -q 'open the PR by hand for branch feature/z'" "$out"
 git remote set-url origin https://example.com/repo.git
 out=$(pr_open main feature/z t "$TMP/body.md"); rc=$?
