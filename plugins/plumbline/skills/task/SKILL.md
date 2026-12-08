@@ -23,8 +23,10 @@ Jira tool (for example Atlassian's `getJiraIssue`, or `jira_get_issue`):
 
 1. Fetch issue `<id>` with its description, acceptance criteria field if the
    project has one, status, and comments.
-2. Write what it returned, unchanged, to `docs/tasks/<id>/jira.md`: summary,
-   description, acceptance criteria, then the comments with author and date.
+2. Write what it returned to `docs/tasks/<id>/jira.md`: summary, description,
+   acceptance criteria, then the comments with their dates. Leave out
+   people's names and email addresses (write "reporter" or "commenter"): this
+   file is committed.
 3. Launch `plumbline:task-intake`: "Write docs/tasks/<id>/task.md from
    docs/tasks/<id>/jira.md, following your instructions."
 
@@ -35,8 +37,10 @@ With no task file and no Jira tool, tell the user in one line to write
 
 Run `"${CLAUDE_PLUGIN_ROOT}"/scripts/task.sh run <id>` **in the background**
 (it takes from minutes to an hour) and wait for it to finish. Do not do any
-of its steps yourself. If it stops early, it has already opened a draft PR
-that says why; do not try to repair the run.
+of its steps yourself. If it stops before its first step (a missing tool,
+Docker not running), show the message: nothing was spent. If it stops later
+as "blocked", it has already opened a draft PR that says why and what to do
+next; do not try to repair the run.
 
 ## 3. Jira
 
@@ -51,4 +55,5 @@ draft), move the issue to that status.
 
 In a few lines: the pull request link and whether it is ready, a draft or
 blocked; the risk and its reasons; decisions made without the user; time and
-cost from `docs/tasks/<id>/metrics.tsv`.
+cost from `docs/tasks/<id>/metrics.tsv`. For a blocked run, add the "What
+now" line from `docs/tasks/<id>/risk.md`.

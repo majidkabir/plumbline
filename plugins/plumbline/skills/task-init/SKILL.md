@@ -21,6 +21,10 @@ the user, if any: $ARGUMENTS
    - For Gradle, switch to the commented Gradle commands.
    - If there is no `mvnw`/`gradlew`, use `mvn`/`gradle`.
    - Set `migrations` to where migrations really are.
+   - If `git config plumbline.branchPrefix` is set or the repository's
+     branches all share a prefix (`feature/...`), set `branch_prefix` to it.
+   - If the project has no Testcontainers tests and will not get any, empty
+     `preflight`.
    - Without springdoc and without a committed OpenAPI file, leave `api_spec`
      empty. With a committed contract file, point `api_spec` at it.
    Leave the human_path list as it is unless a path clearly does not exist in
@@ -39,7 +43,11 @@ the user, if any: $ARGUMENTS
    newer version of either, keep it. Add `spring-boot-testcontainers` and the
    Testcontainers modules for the database (and Kafka) if they are missing,
    using the version the Spring Boot BOM manages.
-6. Tests, in the main package's test folder (replace `BASE_PACKAGE`):
+6. Tests, in the main package's test folder (replace `BASE_PACKAGE`). The
+   templates are starting points: adapt their imports and annotations to the
+   Spring Boot, Jackson, Testcontainers and Liquibase versions on this
+   project's classpath (for example Testcontainers 1.x keeps containers in
+   `org.testcontainers.containers`). They count only when step 7 passes.
    - `ArchitectureTest.java`. Then add rules for the layering the code
      already follows (for example `layeredArchitecture()` if packages are
      split by web/service/repository). Only rules the code already obeys.

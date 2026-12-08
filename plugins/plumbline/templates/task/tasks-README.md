@@ -14,3 +14,6 @@ the safer reading and lists that choice on the pull request for you to check.
 
 The other files in a task folder are written by the run: the plan, the reviews,
 the checks and the risk report. They are part of the pull request.
+
+If a run ends "blocked", its draft PR says why and what to do. Fix that and
+run the same command again: it continues from where it stopped.

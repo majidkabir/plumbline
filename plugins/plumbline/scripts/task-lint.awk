@@ -6,7 +6,7 @@
 #   plan        check plan.md (needs PL_ACS: the task's AC ids)
 #   rows        print the plan's test rows: AC <tab> class <tab> method <tab> kind <tab> expect
 #   files       print the plan's file list: path <tab> action
-#   junit       parse JUnit XML reports: class <tab> name <tab> pass|fail|skip
+#   junit       parse JUnit XML reports: class <tab> name <tab> pass|fail|skip|broken
 #   pit         parse a PIT mutations.xml: "total N", "detected N", then survivors
 #
 # Portable awk only (mawk, BSD awk, gawk).
@@ -37,17 +37,24 @@ BEGIN {
 }
 
 # ------------------------------------------------------------------ junit
+# A test that could not start is "broken", not a real failure: the Spring
+# context did not load, Docker is missing, or a class is not there. Such an
+# error must never count as "the test fails before the code exists" or as
+# proof of a review finding.
 mode == "junit" {
   r = $0
   if (r ~ /^testcase[ \t\r\n]/) {
-    cls = attr(r, "classname"); name = attr(r, "name"); st = "pass"; open = 1
+    cls = attr(r, "classname"); name = attr(r, "name"); st = "pass"; open = 1; infail = 0
+    if (name == "initializationError" || name == "classMethod") st = "broken"
     if (r ~ /\/>[ \t\r\n]*$/) { print cls "\t" name "\t" st; open = 0 }
     next
   }
   if (!open) next
-  if (r ~ /^(failure|error)[ \t\r\n>\/]/) st = "fail"
+  if (r ~ /^(failure|error)[ \t\r\n>\/]/) { if (st != "broken") st = "fail"; infail = 1 }
+  else if (r ~ /^\/(failure|error)/) infail = 0
   else if (r ~ /^skipped[ \t\r\n>\/]/ && st == "pass") st = "skip"
-  else if (r ~ /^\/testcase/) { print cls "\t" name "\t" st; open = 0 }
+  else if (r ~ /^\/testcase/) { print cls "\t" name "\t" st; open = 0; infail = 0; next }
+  if (infail && r ~ /Failed to load ApplicationContext|ApplicationContext failure threshold|ContainerLaunchException|ContainerFetchException|Could not find a valid Docker environment|UnsatisfiedDependencyException|NoSuchBeanDefinitionException|BeanCreationException|BeanDefinitionStoreException|ExceptionInInitializerError|NoClassDefFoundError|ClassNotFoundException|NoSuchMethodError/) st = "broken"
   next
 }
 

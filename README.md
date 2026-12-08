@@ -15,6 +15,13 @@ For teams where nobody has time, or the depth, to review a plan or every line
 of AI-written code. Instead of asking people to judge, the run proves what it
 can with checks that fail the build, and points a senior at what it cannot.
 
+> **Status: experimental.** The script's control flow is tested end to end
+> with a fake Claude and a fake build (`sh tests/run.sh`, on Linux and macOS
+> in CI). It has **not yet been run with a real model on a real Spring Boot
+> repository**, and the Java templates have not been compiled in CI. Pilot it
+> on a non-critical service first, and have a senior read every PR until
+> `task.sh stats` gives you reason not to.
+
 ```
 task.md (your acceptance criteria)
   writer:   plan + failing tests     -> test reviewer (fresh)    -> tests frozen
@@ -24,74 +31,122 @@ task.md (your acceptance criteria)
 ```
 
 One writer session does every edit, so plan, tests and code come from one
-context. Reviewers start fresh and only read. `task.sh run` drives the steps
-with `claude -p` and JSON-schema output, so no prompt has to remember the
-order of steps or a file format. A task run takes from minutes to an hour; it
-can be resumed with the same command.
+context. Reviewers start fresh. `task.sh run` drives the steps with
+`claude -p` and JSON-schema output, so no prompt has to remember the order of
+steps or a file format.
+
+### Quickstart
+
+Once per repository, by a senior:
+
+1. Install `jq`, Docker, Claude Code 2.1.259 or later, and `gh` (GitHub) or
+   `az` with `az extension add --name azure-devops` and `az login` (Azure
+   DevOps).
+2. In Claude Code, in the repository: `/plugin marketplace add majidkabir/plumbline`,
+   `/plugin install plumbline@plumbline`, then `/plumbline:task-init`.
+3. Review and merge the PR it opens. It holds the rules every run is held to:
+   build commands, spending limits, `branch_prefix`, and the paths that
+   always need a senior.
+
+Per task, by any developer (the plugin installs itself from
+`.claude/settings.json` when you open the repository):
+
+1. Copy `docs/tasks/TEMPLATE.md` to `docs/tasks/<ID>/task.md` and write the
+   acceptance criteria, or have a Jira MCP server connected.
+2. Run `/plumbline:task <ID>` (a task id, a Jira key or a Jira link).
+3. Wait. A run takes from minutes to an hour and is limited to
+   `max_run_cost_usd` (25 by default). You get a pull request.
 
 | Command | What it does |
 |---|---|
-| `/plumbline:task-init` | Once per repo: task policy, ArchUnit rules, pitest, Testcontainers, API contract test. Opens a PR a senior merges. |
-| `/plumbline:task <ID>` | Builds `docs/tasks/<ID>/task.md` into a pull request. |
-| `/plumbline:task <JIRA-KEY>` | Same, starting from a Jira issue (key or link) when a Jira MCP server is connected. |
+| `/plumbline:task-init` | Once per repo: task policy, ArchUnit rules, SpotBugs, pitest, Testcontainers, migration rollback test, API contract test. Opens a PR a senior merges. |
+| `/plumbline:task <ID>` | Builds `docs/tasks/<ID>/task.md`, or the Jira issue `<ID>`, into a pull request. |
 
-**From Jira.** With a Jira MCP server connected (Atlassian's remote server or
-any other), `/plumbline:task ORD-142` fetches the issue, saves it as
-`docs/tasks/ORD-142/jira.md`, and copies its acceptance criteria word for word
-into `task.md`. If the issue has none, the run drafts them and the PR says so
-(senior review). When the PR is open, the issue gets a comment with the link
-and the risk, and moves to `jira_transition` from the policy if you set one.
+**From Jira.** With a Jira MCP server connected, the run saves the issue as
+`docs/tasks/<ID>/jira.md` (without people's names) and copies its acceptance
+criteria word for word into `task.md`. If the issue has none, the run drafts
+them; if a comment changed one, the comment's version is used. Both cases
+are flagged for a senior. When the PR is open, the issue gets a comment with
+the link and the risk, and moves to `jira_transition` from the policy if you
+set one.
 
-What the script enforces, not the model:
+### What you get back
+
+- **A ready PR labelled `plumbline: low risk`.** No policy rule fired.
+- **A ready PR labelled `plumbline: needs senior review`.** The PR lists the
+  exact reasons: migrations, security or build files, API changes, size,
+  files outside the plan, weak tests, review findings no test could prove,
+  and choices the run made where the task was unclear ("decided without the
+  task owner"). A senior checks those points, not the whole diff.
+- **A draft PR.** The code review proved problems that are still open after
+  the allowed rounds; their failing proof tests are in the branch.
+- **A draft PR labelled `plumbline: blocked`.** The run could not reach a
+  correct change. It says why, at which step, and what to do. Fix that and
+  run the same command again: it continues from that step.
+
+To change a PR, push to its branch like any other. To start over, delete the
+branch and run the task again. Logs and every agent step's output stay on the
+machine that ran it, in `.git/plumbline/run/<ID>/`.
+
+### What the script enforces, not the model
 
 - **Every acceptance criterion has a test**, named `acN_...`, that fails
   before the code exists and passes after. A test that passes too early is
-  rejected: it tests nothing new.
-- **Tests are frozen** once reviewed. A hook blocks the writer from editing
-  them (or the standards, task and plan) while it codes, and the script checks
-  again afterwards. A test the writer believes is wrong goes to the test
-  reviewer as a dispute, once.
+  rejected, and so is one that cannot start (Spring context, Docker): that is
+  broken, not failing.
+- **Tests are frozen** once reviewed: the code must pass them unchanged.
+  Existing tests the task has to change are changed, and reviewed, before the
+  freeze. A test the writer believes is wrong goes to the test reviewer as a
+  dispute; disputes are counted and limited.
 - **Full build** with every existing test, ArchUnit rules and SpotBugs with
   FindSecBugs (existing findings baselined, so only new code is held to it).
 - **Review findings need proof.** A code reviewer's blocker or major finding
-  (security included) only counts with a new `*ProofTest`: a `@SpringBootTest`
-  through the real API, on Testcontainers, no mocks. The script runs it: if it
-  passes, the finding is dropped; if it fails, the test is frozen and the fix
-  must make it pass. Without a proof, the finding becomes a note on the PR.
-  One full review, then one that checks only the fix. No follow-up tasks are
-  created; only security, data-loss and breaking-change concerns a test cannot
-  settle go to a senior.
-- **Mutation score** (pitest) on the changed classes; surviving mutants are
-  listed on the PR.
+  becomes work only with a new `*ProofTest`: a `@SpringBootTest` through the
+  real API, on Testcontainers, no mocks. If the test fails, it is frozen and
+  the fix must make it pass. If it passes, the finding is dropped. A finding
+  without a working proof changes nothing but is listed on the PR and flags
+  it for a senior. One full review, then one that checks only the fix. No
+  follow-up tasks are created.
+- **Reviewers do not change code.** The test reviewer has read-only tools;
+  anything the code reviewer leaves behind besides proof tests is undone.
+- **Mutation score** (pitest: how many deliberately planted bugs the tests
+  catch) on the changed classes; survivors are listed on the PR.
 - **Migrations**: `LiquibaseRollbackTest` (added by task-init) applies, rolls
   back and reapplies every changeset on a real Postgres in the build. Drops,
   renames, type changes and NOT NULL without a default are flagged, in SQL and
   Liquibase YAML/XML alike, and so are edits to existing changelogs. Applied
   Flyway migrations are never edited.
 - **API contract**: breaking OpenAPI changes are flagged (openapi-diff).
-- **Optional**: `security_review = yes` in the policy also runs Claude Code's
-  built-in `/security-review`; its output goes on the PR as a note.
-- **Policy from the default branch**: a run cannot loosen its own rules.
+- **Limits**: claude steps, cost and time per run, review rounds, retries.
+- **Policy from the default branch**: a run cannot loosen its own rules. The
+  run's state lives under `.git/`, outside the files the agent edits.
+- **Optional**: `security_review = yes` also runs Claude Code's built-in
+  `/security-review`; its output goes on the PR as a note.
 
-It never stops to ask. An unclear point gets the safest default, and the PR
-lists it under "decided without the task owner". The PR is labelled
-`plumbline: low risk` or `plumbline: needs senior review` with the exact
-files and reasons (migrations, security, API, build files, size, files outside
-the plan, weak tests, reviewer notes). A run that cannot reach a correct change
-opens a draft PR labelled `plumbline: blocked` that says why. Merging stays
-with your reviewers.
+It never stops to ask. An unclear point gets the safest reading, and the PR
+lists it. Merging stays with your reviewers.
 
-Setup: `/plumbline:task-init`, review and merge its PR, then copy
-`docs/tasks/TEMPLATE.md` to `docs/tasks/<ID>/task.md`, write the acceptance
-criteria and run `/plumbline:task <ID>` (or `task.sh run <ID>` in a
-terminal). Needs `jq`, Claude Code 2.1.259 or later, and Docker for
-integration tests. On subscription plans, `claude -p` usage draws from the
-Agent SDK credit.
+### What it does not protect against
+
+- **It is not a sandbox.** The agent may run the build, and a build runs
+  whatever the build file says, with the environment of whoever started the
+  run. Run tasks in a dev container or on a CI runner that holds only the
+  credentials the build needs. A hook blocks edits a step should not make,
+  but it is a guard against mistakes, not a security boundary.
+- **Source code and Jira text go to your Claude provider**, under whatever
+  agreement your Claude Code setup has.
+- **A risk label is rules, not judgement.** "Low risk" means no rule fired.
+- **Known gaps:** the Java templates need adapting to your Spring Boot and
+  Testcontainers versions (task-init does this and must get a green build);
+  `LiquibaseRollbackTest` checks every changeset, so a history without
+  rollbacks needs them added or the test narrowed; multi-module and Gradle
+  builds are less tested than single-module Maven.
 
 **Is it paying off?** Every run writes `docs/tasks/<ID>/metrics.tsv`: minutes,
-cost, writer steps, review rounds, disputes, risk, and whether it ended ready,
+cost, claude steps, review rounds, disputes, risk, and whether it ended ready,
 draft or blocked. `task.sh stats` lists all runs and how many commits people
-added to each PR branch after the run. Judge it on that, after 5 real tasks.
+added to each PR branch after the run. It does not know review time or later
+defects: track those yourself during a pilot.
 
 ## Requirements track
 
@@ -117,7 +172,8 @@ In the project you want to build:
 Both add the marketplace to `.claude/settings.json`, so the rest of the team
 gets the plugin when they open the project.
 
-You need git and a POSIX shell (Git Bash on Windows). For automatic pull
+You need git and a POSIX shell (Git Bash on Windows; untested there so far),
+plus `jq` and Docker for the task track. For automatic pull
 requests: the GitHub CLI `gh` when origin is on github.com, or the Azure CLI
 `az` with the `azure-devops` extension when it is on Azure DevOps
 (`dev.azure.com` or `*.visualstudio.com`). Without one, the branch is pushed and
@@ -125,8 +181,10 @@ you open the PR by hand. Without a remote it works in local mode: merging the
 step's branch into `main` is the approval.
 
 **Branch names.** Branches are named `plumbline/<step>-<time>` and
-`plumbline/task-<ID>`. If your repo requires another prefix, set it once:
-`git config plumbline.branchPrefix feature/`.
+`plumbline/task-<ID>`. If your repo requires another prefix, set
+`branch_prefix = feature/` in `docs/standards/task-policy.conf` (task track,
+shared by the team) or run `git config plumbline.branchPrefix feature/`
+(both tracks, per clone).
 
 **Files your tooling keeps changed.** If a hook or team kit keeps files
 modified or untracked in the working tree (`.claude/`, `.mcp.json`,
