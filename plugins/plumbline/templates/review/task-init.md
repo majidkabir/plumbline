@@ -5,3 +5,5 @@
 - [ ] The pitest and ArchUnit versions are ones your build allows.
 
 Once merged, a task run reads this policy from the default branch only. Later changes to it always get the senior-review label.
+- [ ] `branch_prefix` matches your branch rules, and the spending limits (`max_run_cost_usd`, `max_claude_calls`) fit your budget.
+- [ ] You accept where runs happen: a build command runs whatever the build file says, with the environment of whoever runs the task.

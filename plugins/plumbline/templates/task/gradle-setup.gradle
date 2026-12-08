@@ -1,9 +1,11 @@
 // What /plumbline:task-init adds to build.gradle (Groovy DSL; translate for
-// build.gradle.kts). Check both versions against the Gradle Plugin Portal and
-// Maven Central when you add them.
+// build.gradle.kts). Versions are known-good minimums: task-init uses the
+// newest stable release it can find, and Dependabot or Renovate keep them
+// current after that. 1.15.0 is the last stable gradle-pitest-plugin; on
+// Gradle 9 use the 1.19.0 release candidates until a stable one ships.
 
 plugins {
-    id 'info.solidsoft.pitest' version '1.19.0-rc.1'
+    id 'info.solidsoft.pitest' version '1.15.0'
     id 'com.github.spotbugs' version '6.1.7'
 }
 

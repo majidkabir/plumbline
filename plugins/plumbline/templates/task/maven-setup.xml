@@ -1,6 +1,7 @@
 <!--
-  What /plumbline:task-init adds to pom.xml. Versions were current in late
-  2026; use newer ones if your build already pins them.
+  What /plumbline:task-init adds to pom.xml. Versions are known-good
+  minimums: task-init uses the newest stable release it can find, and
+  Dependabot or Renovate keep them current after that.
 -->
 
 <!-- 1. In <properties> -->

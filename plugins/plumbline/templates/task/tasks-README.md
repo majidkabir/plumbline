@@ -9,8 +9,11 @@ what is saved and what is not. Every criterion becomes a test that must fail
 before the code is written and pass after, so a vague criterion becomes a vague
 test.
 
-The run stops to ask you only when a criterion can be read two ways and the
-answer changes what the code does. Everything else ends as a pull request.
+The run never stops to ask. When a criterion can be read two ways, it picks
+the safer reading and lists that choice on the pull request for you to check.
 
 The other files in a task folder are written by the run: the plan, the reviews,
 the checks and the risk report. They are part of the pull request.
+
+If a run ends "blocked", its draft PR says why and what to do. Fix that and
+run the same command again: it continues from where it stopped.
